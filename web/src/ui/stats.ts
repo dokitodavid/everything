@@ -2,6 +2,7 @@
 import { stateToElements } from "../physics/kepler";
 import { dot, norm, normalize, sub } from "../physics/vec3";
 import type { BodyView } from "../render/bodyView";
+import type { GhostSim } from "../sim/ghost";
 
 export const AU_KM = 149_597_870.7;
 const C_KM_S = 299_792.458;
@@ -32,6 +33,23 @@ export function fmtDuration(s: number): string {
 }
 
 export type Row = [string, string] | ["section", string];
+
+const dateFmt = new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+
+/** Comparação do integrador C++ (fantasma) com o JPL para o corpo em foco. */
+export function ghostRows(view: BodyView, ghost: GhostSim, index: number): Row[] {
+  const err = norm(sub(ghost.position(index), view.position));
+  const rows: Row[] = [
+    ["section", "Integrador C++ × JPL"],
+    ["Física", ghost.relativity ? "Newton + relatividade (1PN)" : "só Newton"],
+    ["Método", "Yoshida 4ª ordem, passo ≤ 1 h"],
+    ["Integrando desde", `${dateFmt.format(new Date(ghost.t0 * 1000))}`],
+    ["Tempo integrado", fmtDuration(ghost.t - ghost.t0)],
+    ["Erro de posição", `${fmt(err, err < 10 ? 2 : 0)} km  (${fmt(err / view.info.radius_km, 3)} raios)`],
+    ["Deriva de energia |ΔE/E|", ghost.energyDrift > 0 ? fmtSci(ghost.energyDrift, 2) : "0"],
+  ];
+  return rows;
+}
 
 export function bodyStats(view: BodyView, views: Map<string, BodyView>): Row[] {
   const b = view.info;

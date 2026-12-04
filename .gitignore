@@ -6,6 +6,10 @@ __pycache__/
 # Dados baixados (recriados com: python -m app.prepare)
 server/data/
 
+# Builds do núcleo C++ (o .wasm final fica em web/src/wasm/ e vai para o git)
+core/build/
+core/build-wasm/
+
 # Node
 web/node_modules/
 web/dist/

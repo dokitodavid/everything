@@ -201,6 +201,23 @@ export function makeSaturnRingTexture(innerKm: number, outerKm: number): THREE.C
   return tex;
 }
 
+/** Anel fino para marcar a posição prevista pelo integrador ("fantasma"). */
+export function makeRingTexture(): THREE.CanvasTexture {
+  const s = 128;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = s;
+  const ctx = canvas.getContext("2d")!;
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 7;
+  ctx.setLineDash([16, 10]);
+  ctx.beginPath();
+  ctx.arc(s / 2, s / 2, s / 2 - 6, 0, Math.PI * 2);
+  ctx.stroke();
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 export function makeGlowTexture(): THREE.CanvasTexture {
   const s = 256;
   const canvas = document.createElement("canvas");

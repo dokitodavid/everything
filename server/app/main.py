@@ -3,6 +3,8 @@
 GET /api/catalog              corpos, orientação, cobertura temporal e referencial
 GET /api/ephemeris            estados (binário float64) numa grade de tempos
 GET /api/stars/bright         céu real de fundo (Hipparcos, mag <= 6,5)
+GET /api/asteroids/meta       metadados dos asteroides (JPL SBDB)
+GET /api/asteroids/elements   elementos orbitais dos asteroides (binário)
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 
+from . import asteroids
 from .bodies import BODIES
 from .ephemeris import Ephemeris, body_axes_ecliptic
 from .stars import load_bright_stars
@@ -97,3 +100,25 @@ def bright_stars() -> dict:
     if "stars" not in state:
         state["stars"] = load_bright_stars()
     return state["stars"]
+
+
+def _asteroids() -> tuple[dict, bytes]:
+    if "asteroids" not in state:
+        state["asteroids"] = asteroids.load()
+    return state["asteroids"]
+
+
+@app.get("/api/asteroids/meta")
+def asteroids_meta() -> dict:
+    return _asteroids()[0]
+
+
+@app.get("/api/asteroids/elements")
+def asteroids_elements() -> Response:
+    """Binário: float32 [a_km, e, i, Ω, ω, M0] x N, depois uint8 classe x N."""
+    meta, blob = _asteroids()
+    return Response(
+        content=blob,
+        media_type="application/octet-stream",
+        headers={"X-Count": str(meta["count"]), "Cache-Control": "public, max-age=86400"},
+    )

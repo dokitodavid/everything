@@ -1,0 +1,15 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "pybind11>=2.12"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "universe-core"
+version = "0.2.0"
+description = "Núcleo C++ do Universe: Kepler e integrador gravitacional de N corpos"
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+
+[tool.scikit-build]
+cmake.version = ">=3.20"
+build.verbose = false
+cmake.build-type = "Release"

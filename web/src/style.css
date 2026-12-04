@@ -31,7 +31,11 @@ html, body { margin: 0; height: 100%; overflow: hidden; }
 #brand h1 { margin: 0; font-size: 20px; font-weight: 300; letter-spacing: .35em; text-transform: uppercase; }
 #brand p { margin: 2px 0 0; font-size: 11px; color: var(--muted); }
 
-#bodies { top: 76px; left: 14px; width: 190px; }
+#sidebar {
+  position: fixed; top: 76px; left: 14px; bottom: 14px; width: 220px;
+  display: flex; flex-direction: column; gap: 10px; overflow-y: auto; scrollbar-width: thin;
+}
+#sidebar .panel { position: static; }
 #body-list { list-style: none; margin: 0 0 8px; padding: 0; }
 #body-list li {
   padding: 5px 8px; border-radius: 6px; cursor: pointer; display: flex; align-items: center; gap: 8px;
@@ -51,8 +55,13 @@ html, body { margin: 0; height: 100%; overflow: hidden; }
 #info-rows .section { grid-column: 1 / -1; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border);
   font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--accent); }
 
-#toggles { bottom: 14px; left: 14px; display: flex; flex-direction: column; gap: 4px; }
+#toggles { display: flex; flex-direction: column; gap: 4px; }
 #toggles label { cursor: pointer; user-select: none; }
+#toggles h2 { margin: 8px 0 2px; }
+#toggles h2:first-child { margin-top: 0; }
+#asteroid-groups { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+.swatch { display: inline-block; width: 8px; height: 8px; border-radius: 50%; vertical-align: middle; }
+.hint { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
 
 #timebar { bottom: 14px; left: 50%; transform: translateX(-50%); display: flex; gap: 18px; align-items: center; }
 #timebar .time { min-width: 220px; }
@@ -77,10 +86,13 @@ input[type="datetime-local"] { color-scheme: dark; padding: 4px 6px; }
 }
 .label:hover { color: #fff; }
 .label-moon { font-size: 11px; color: rgba(200, 210, 225, 0.75); }
+.label-asteroid { pointer-events: auto; cursor: help; font-size: 10px; color: rgba(200, 190, 240, 0.75); }
 .label-star { pointer-events: none; font-size: 10px; color: rgba(170, 190, 220, 0.55); font-style: italic; }
 
+/* telas estreitas: a barra de tempo vai para a direita para não cobrir a coluna lateral */
 @media (max-width: 1180px) {
-  #toggles { bottom: auto; top: 470px; }
+  #timebar { left: auto; right: 14px; transform: none; flex-wrap: wrap; gap: 8px; max-width: calc(100% - 264px); }
+  #info { max-height: calc(100% - 190px); }
 }
 
 #status {

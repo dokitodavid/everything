@@ -11,3 +11,10 @@ dependencies:
   - astropy
   - pytest
   - httpx
+  - matplotlib
+  # núcleo C++ (fase 2)
+  - cmake
+  - ninja
+  - pybind11
+  - scikit-build-core
+  - emscripten  # compila o núcleo para WebAssembly

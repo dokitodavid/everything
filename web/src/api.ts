@@ -46,6 +46,34 @@ export interface EphemerisChunk {
   data: Float64Array; // [corpo][amostra][6]
 }
 
+export interface AsteroidMeta {
+  source: string;
+  count: number;
+  epoch_unix: number;
+  classes: { code: string; label: string; neo: boolean }[];
+  class_counts: Record<string, number>;
+  named: { index: number; name: string; H: number; diameter_km: number | null; class: string }[];
+}
+
+export interface AsteroidData {
+  meta: AsteroidMeta;
+  elements: Float32Array; // [a_km, e, i, Ω, ω, M0] x count
+  classes: Uint8Array;
+}
+
+export async function fetchAsteroids(): Promise<AsteroidData> {
+  const meta = await getJson<AsteroidMeta>("/api/asteroids/meta");
+  const r = await fetch("/api/asteroids/elements");
+  if (!r.ok) throw new Error(`asteroides: HTTP ${r.status}`);
+  const buf = await r.arrayBuffer();
+  const n = meta.count;
+  return {
+    meta,
+    elements: new Float32Array(buf, 0, n * 6),
+    classes: new Uint8Array(buf, n * 6 * 4, n),
+  };
+}
+
 async function getJson<T>(url: string): Promise<T> {
   const r = await fetch(url);
   if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);

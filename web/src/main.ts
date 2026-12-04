@@ -1,16 +1,19 @@
 import "./style.css";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { fetchBrightStars, fetchCatalog, type Catalog } from "./api";
+import { fetchAsteroids, fetchBrightStars, fetchCatalog, type Catalog } from "./api";
+import { loadCore } from "./core";
+import { AsteroidCloud, GROUPS, type GroupId } from "./render/asteroids";
+import { GhostSim } from "./sim/ghost";
 import { orbitPolyline } from "./physics/kepler";
 import { lerp, sub, type Vec3 } from "./physics/vec3";
 import { BodyView, ORBIT_POINTS } from "./render/bodyView";
 import { relScene } from "./render/coords";
 import { Sky } from "./render/sky";
-import { makeBodyTexture } from "./render/textures";
+import { makeBodyTexture, makeRingTexture } from "./render/textures";
 import { SimClock } from "./sim/clock";
 import { EphemerisCache } from "./sim/ephemerisCache";
-import { AU_KM, bodyStats } from "./ui/stats";
+import { AU_KM, bodyStats, ghostRows } from "./ui/stats";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const status = $("status");
@@ -84,6 +87,37 @@ async function main(): Promise<void> {
   const clock = new SimClock(catalog.coverage.start_unix, catalog.coverage.end_unix);
   const cache = new EphemerisCache(catalog.coverage);
 
+  // ---------- núcleo C++ (WebAssembly): asteroides e integrador ----------
+  const gmSun = catalog.bodies.find((b) => b.id === "sun")!.gm_km3_s2;
+  let asteroids: AsteroidCloud | null = null;
+  let ghost: GhostSim | null = null;
+  const ghostMarkers = new Map<string, THREE.Sprite>();
+  const coreReady = loadCore();
+  Promise.all([coreReady, fetchAsteroids()])
+    .then(([core, data]) => {
+      asteroids = new AsteroidCloud(core, data, gmSun, labelLayer);
+      scene.add(asteroids.points);
+      $("brand-sub").textContent += ` · ${data.meta.count.toLocaleString("pt-BR")} asteroides (JPL SBDB)`;
+      for (const g of GROUPS) asteroids.setGroupVisible(g.id, astToggles[g.id].checked);
+    })
+    .catch((e) => console.warn("asteroides indisponíveis", e));
+  coreReady
+    .then((core) => {
+      ghost = new GhostSim(core, catalog.bodies);
+      const ring = makeRingTexture();
+      for (const info of catalog.bodies) {
+        const s = new THREE.Sprite(new THREE.SpriteMaterial({
+          map: ring, color: info.color, sizeAttenuation: false, depthTest: false, depthWrite: false, transparent: true,
+        }));
+        s.scale.setScalar(0.03);
+        s.visible = false;
+        s.renderOrder = 10;
+        scene.add(s);
+        ghostMarkers.set(info.id, s);
+      }
+    })
+    .catch((e) => console.warn("núcleo WebAssembly indisponível", e));
+
   // ---------- foco e origem flutuante ----------
   let focusId = "sun";
   let fromId = "sun";
@@ -151,7 +185,35 @@ async function main(): Promise<void> {
     labels: $<HTMLInputElement>("t-labels"),
     stars: $<HTMLInputElement>("t-stars"),
     starNames: $<HTMLInputElement>("t-starnames"),
+    ghosts: $<HTMLInputElement>("t-ghosts"),
+    relativity: $<HTMLInputElement>("t-relativity"),
   };
+
+  // filtros de asteroides, um por grupo orbital
+  const astBox = $("asteroid-groups");
+  const astToggles = {} as Record<GroupId, HTMLInputElement>;
+  for (const g of GROUPS) {
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = true;
+    input.addEventListener("change", () => asteroids?.setGroupVisible(g.id, input.checked));
+    label.append(input, ` `, Object.assign(document.createElement("span"), { className: "swatch", style: `background:${g.color}` }), ` ${g.label}`);
+    astBox.appendChild(label);
+    astToggles[g.id] = input;
+  }
+
+  toggles.ghosts.addEventListener("change", () => {
+    if (!ghost) return;
+    if (toggles.ghosts.checked) void ghost.start(clock.t);
+    else ghost.stop();
+    renderInfo(true);
+  });
+  toggles.relativity.addEventListener("change", () => {
+    if (!ghost) return;
+    ghost.setRelativity(toggles.relativity.checked);
+    renderInfo(true);
+  });
 
   const playBtn = $("play");
   const updateTimeUi = () => {
@@ -193,6 +255,9 @@ async function main(): Promise<void> {
     $("info-title").textContent = v.info.name;
     $("info-note").textContent = v.info.note;
     const rows = bodyStats(v, views);
+    if (ghost?.ready && toggles.ghosts.checked) {
+      rows.push(...ghostRows(v, ghost, catalog.bodies.findIndex((b) => b.id === v.info.id)));
+    }
     $("info-rows").innerHTML = rows
       .map(([k, val]) => (k === "section" ? `<div class="section">${val}</div>` : `<dt>${k}</dt><dd>${val}</dd>`))
       .join("");
@@ -230,6 +295,7 @@ async function main(): Promise<void> {
   let lastFrame = performance.now();
   let lastOrbit = 0;
   let lastSimForOrbit = NaN;
+  let lastPerf = 0;
   let ready = false;
 
   function frame(now: number): void {
@@ -289,6 +355,29 @@ async function main(): Promise<void> {
       v.orbitLine.visible = toggles.orbits.checked && !closeUp && (v.info.kind !== "moon" || orbitPx > 30);
     }
 
+    // asteroides: o C++ propaga ~128 mil órbitas de Kepler; a nuvem fica centrada no Sol
+    const sunView = views.get("sun")!;
+    if (asteroids) {
+      asteroids.update(clock.t, now);
+      relScene(sunView.state, origin, asteroids.points.position);
+      if (now - lastPerf > 500) {
+        lastPerf = now;
+        $("asteroid-perf").textContent =
+          `Kepler em C++/WASM: ${asteroids.count.toLocaleString("pt-BR")} órbitas em ${asteroids.lastMs.toFixed(1)} ms`;
+      }
+    }
+
+    // fantasmas: onde o integrador C++ acha que cada corpo está
+    if (ghost) {
+      const on = toggles.ghosts.checked && ghost.ready;
+      if (on) ghost.update(clock.t);
+      catalog.bodies.forEach((b, i) => {
+        const m = ghostMarkers.get(b.id)!;
+        m.visible = on;
+        if (on) relScene(ghost!.position(i), origin, m.position);
+      });
+    }
+
     // rótulos
     screen.clear();
     for (const v of views.values()) screen.set(v.info.id, project(v.group.position));
@@ -303,6 +392,18 @@ async function main(): Promise<void> {
       if (show && p) {
         const rPx = (v.displayRadius / camera.position.distanceTo(v.group.position)) * vh * 0.9;
         v.label.style.transform = `translate(${p[0] + Math.max(6, rPx * 0.75)}px, ${p[1] - Math.max(6, rPx * 0.75) - 8}px)`;
+      }
+    }
+    if (asteroids) {
+      const sunPos = sunView.position;
+      for (const a of asteroids.labels) {
+        let p: [number, number] | null = null;
+        if (toggles.labels.checked && asteroids.isIndexVisible(a.index)) {
+          const h = asteroids.eclipticPosition(a.index);
+          p = project(relScene([sunPos[0] + h[0], sunPos[1] + h[1], sunPos[2] + h[2]], origin, tmp));
+        }
+        a.el.style.display = p ? "block" : "none";
+        if (p) a.el.style.transform = `translate(${p[0] + 4}px, ${p[1] - 14}px)`;
       }
     }
 
