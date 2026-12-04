@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Universe</title>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+    <div id="labels"></div>
+
+    <header id="brand">
+      <h1>Universe</h1>
+      <p>Sistema Solar · efemérides JPL DE440s · céu Hipparcos</p>
+    </header>
+
+    <nav id="bodies" class="panel">
+      <h2>Corpos</h2>
+      <ul id="body-list"></ul>
+      <button id="overview" class="wide">Visão geral</button>
+    </nav>
+
+    <aside id="info" class="panel">
+      <h2 id="info-title"></h2>
+      <p id="info-note"></p>
+      <dl id="info-rows"></dl>
+    </aside>
+
+    <div id="toggles" class="panel">
+      <label><input type="checkbox" id="t-orbits" checked /> Órbitas</label>
+      <label><input type="checkbox" id="t-labels" checked /> Rótulos</label>
+      <label><input type="checkbox" id="t-stars" checked /> Estrelas</label>
+      <label><input type="checkbox" id="t-starnames" /> Nomes das estrelas</label>
+    </div>
+
+    <footer id="timebar" class="panel">
+      <div class="time">
+        <div id="date-utc"></div>
+        <div id="date-local"></div>
+      </div>
+      <div class="controls">
+        <button id="slower" title="Mais devagar / voltar (−)">«</button>
+        <button id="play" title="Pausar / continuar (espaço)">⏸</button>
+        <button id="faster" title="Mais rápido (+)">»</button>
+        <span id="rate"></span>
+        <button id="now" title="Voltar para agora (N)">Agora</button>
+        <input type="datetime-local" id="jump" title="Ir para uma data (horário local)" />
+      </div>
+    </footer>
+
+    <div id="status"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

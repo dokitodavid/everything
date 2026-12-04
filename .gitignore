@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Dados baixados (recriados com: python -m app.prepare)
+server/data/
+
+# Node
+web/node_modules/
+web/dist/
+
+# Configuração local da máquina (caminhos absolutos)
+.claude/
+
+# Editor / sistema
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

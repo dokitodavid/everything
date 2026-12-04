@@ -1,0 +1,13 @@
+name: universe
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - numpy
+  - fastapi
+  - uvicorn
+  - skyfield
+  - jplephem
+  - astropy
+  - pytest
+  - httpx

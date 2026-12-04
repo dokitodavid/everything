@@ -1,0 +1,90 @@
+:root {
+  --bg: #000;
+  --panel: rgba(12, 16, 26, 0.72);
+  --border: rgba(140, 170, 220, 0.18);
+  --text: #dfe6f2;
+  --muted: #8a97ad;
+  --accent: #8cc4ff;
+  font-family: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; }
+
+#view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+#labels { position: fixed; inset: 0; pointer-events: none; overflow: hidden; }
+
+.panel {
+  position: fixed;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  backdrop-filter: blur(10px);
+  padding: 12px 14px;
+  font-size: 13px;
+}
+.panel h2 { margin: 0 0 8px; font-size: 12px; font-weight: 600; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+
+#brand { position: fixed; top: 14px; left: 18px; pointer-events: none; }
+#brand h1 { margin: 0; font-size: 20px; font-weight: 300; letter-spacing: .35em; text-transform: uppercase; }
+#brand p { margin: 2px 0 0; font-size: 11px; color: var(--muted); }
+
+#bodies { top: 76px; left: 14px; width: 190px; }
+#body-list { list-style: none; margin: 0 0 8px; padding: 0; }
+#body-list li {
+  padding: 5px 8px; border-radius: 6px; cursor: pointer; display: flex; align-items: center; gap: 8px;
+}
+#body-list li:hover { background: rgba(140, 196, 255, 0.08); }
+#body-list li.active { background: rgba(140, 196, 255, 0.16); color: #fff; }
+#body-list li.moon { padding-left: 26px; font-size: 12px; color: var(--muted); }
+#body-list .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; }
+
+#info { top: 14px; right: 14px; width: 330px; max-height: calc(100% - 150px); overflow-y: auto; }
+#info h2#info-title { font-size: 18px; letter-spacing: .04em; text-transform: none; color: #fff; font-weight: 400; }
+#info-note { margin: -4px 0 8px; color: var(--muted); font-size: 11px; }
+#info-note:empty { display: none; }
+#info-rows { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; }
+#info-rows dt { color: var(--muted); }
+#info-rows dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+#info-rows .section { grid-column: 1 / -1; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border);
+  font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--accent); }
+
+#toggles { bottom: 14px; left: 14px; display: flex; flex-direction: column; gap: 4px; }
+#toggles label { cursor: pointer; user-select: none; }
+
+#timebar { bottom: 14px; left: 50%; transform: translateX(-50%); display: flex; gap: 18px; align-items: center; }
+#timebar .time { min-width: 220px; }
+#date-utc { font-size: 17px; font-variant-numeric: tabular-nums; }
+#date-local { font-size: 11px; color: var(--muted); }
+#timebar .controls { display: flex; gap: 6px; align-items: center; }
+#rate { min-width: 104px; text-align: center; color: var(--accent); font-variant-numeric: tabular-nums; }
+
+button, input[type="datetime-local"] {
+  background: rgba(140, 170, 220, 0.1); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 5px 10px; font: inherit; cursor: pointer;
+}
+button:hover { background: rgba(140, 196, 255, 0.2); }
+button.wide { width: 100%; }
+input[type="datetime-local"] { color-scheme: dark; padding: 4px 6px; }
+
+.label {
+  position: absolute; left: 0; top: 0; pointer-events: auto; cursor: pointer; white-space: nowrap;
+  font-size: 12px; color: rgba(225, 235, 250, 0.9); text-shadow: 0 0 4px #000, 0 0 2px #000;
+  will-change: transform; user-select: none;
+  display: none; /* o laço de renderização mostra quando há posição */
+}
+.label:hover { color: #fff; }
+.label-moon { font-size: 11px; color: rgba(200, 210, 225, 0.75); }
+.label-star { pointer-events: none; font-size: 10px; color: rgba(170, 190, 220, 0.55); font-style: italic; }
+
+@media (max-width: 1180px) {
+  #toggles { bottom: auto; top: 470px; }
+}
+
+#status {
+  position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  color: var(--muted); font-size: 14px; pointer-events: none;
+}
+#status:empty { display: none; }
