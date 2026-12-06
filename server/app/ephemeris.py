@@ -38,7 +38,12 @@ def body_axes_ecliptic(body: Body) -> tuple[list[float], list[float]]:
     pole = radec_to_unit(body.pole_ra_deg, body.pole_dec_deg)
     node = np.cross([0.0, 0.0, 1.0], pole)
     n = np.linalg.norm(node)
-    node = np.array([1.0, 0.0, 0.0]) if n < 1e-12 else node / n
+    if n < 1e-12:
+        # polo sobre o polo celeste (a Terra no modelo IAU): o nó do equador fica em α0 + 90°
+        ra = np.radians(body.pole_ra_deg + 90.0)
+        node = np.array([np.cos(ra), np.sin(ra), 0.0])
+    else:
+        node = node / n
     return (ICRF_TO_ECLIPTIC @ pole).tolist(), (ICRF_TO_ECLIPTIC @ node).tolist()
 
 

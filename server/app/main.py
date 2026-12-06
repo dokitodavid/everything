@@ -2,44 +2,65 @@
 
 GET /api/catalog              corpos, orientação, cobertura temporal e referencial
 GET /api/ephemeris            estados (binário float64) numa grade de tempos
-GET /api/stars/bright         céu real de fundo (Hipparcos, mag <= 6,5)
+GET /api/stars/bright         céu real de fundo (Hipparcos, mag <= 6,5), JSON
+GET /api/stars/field          céu real compacto (Hipparcos, mag <= 7,5), binário
 GET /api/asteroids/meta       metadados dos asteroides (JPL SBDB)
 GET /api/asteroids/elements   elementos orbitais dos asteroides (binário)
+GET /api/events               eclipses, trânsitos, oposições... num intervalo de tempo
+GET /api/textures/manifest    mapas reais disponíveis (e créditos)
+GET /api/textures/{arquivo}   um mapa (WebP/PNG)
 """
 
 from __future__ import annotations
 
+import threading
+import time
 from contextlib import asynccontextmanager
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse
 
-from . import asteroids
+from . import asteroids, textures
 from .bodies import BODIES
 from .ephemeris import Ephemeris, body_axes_ecliptic
-from .stars import load_bright_stars
+from .events import MAX_SPAN_YEARS, EventCatalog
+from .stars import load_bright_stars, load_star_field
 
 MAX_SAMPLES = 2001
 state: dict = {}
 
 
+def _warm_events(catalog: EventCatalog) -> None:
+    """Calcula em segundo plano os eventos da década atual e das vizinhas (~3 s cada)."""
+    now = time.time()
+    try:
+        catalog.between(now - 6 * 31_557_600, now + 12 * 31_557_600)
+    except Exception as e:  # noqa: BLE001 — só um pré-aquecimento
+        print("eventos: pré-cálculo falhou:", e)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    state["eph"] = Ephemeris()
+    eph = Ephemeris()
+    state["eph"] = eph
+    state["events"] = EventCatalog(eph)
+    threading.Thread(target=_warm_events, args=(state["events"],), daemon=True).start()
     yield
     state.clear()
 
 
-app = FastAPI(title="Universe API", version="0.1.0", lifespan=lifespan)
-app.add_middleware(GZipMiddleware, minimum_size=2048)
+app = FastAPI(title="Universe API", version="0.2.0", lifespan=lifespan)
+# Imagens já vêm comprimidas (excluídas por padrão); nível 5 é bem mais rápido que 9 e quase igual.
+app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=5)
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_methods=["GET"],
     allow_headers=["*"],
-    expose_headers=["X-Start", "X-Step", "X-Count", "X-Bodies"],
+    expose_headers=["X-Start", "X-Step", "X-Count", "X-Bodies", "X-Names"],
 )
 
 
@@ -100,6 +121,50 @@ def bright_stars() -> dict:
     if "stars" not in state:
         state["stars"] = load_bright_stars()
     return state["stars"]
+
+
+@app.get("/api/stars/field")
+def star_field() -> Response:
+    """Binário int16 little-endian, 5 por estrela: x, y, z (vetor unitário eclíptico × 32767),
+    magnitude V × 1000, B−V × 1000. Cabeçalho X-Names: JSON {índice: nome}."""
+    if "star_field" not in state:
+        state["star_field"] = load_star_field()
+    blob, names_json, count = state["star_field"]
+    return Response(
+        content=blob,
+        media_type="application/octet-stream",
+        headers={"X-Count": str(count), "X-Names": names_json, "Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.get("/api/events")
+def events(
+    start: float = Query(..., description="unix seconds UTC"),
+    end: float = Query(..., description="unix seconds UTC"),
+) -> dict:
+    eph: Ephemeris = state["eph"]
+    start, end = max(start, eph.start_unix), min(end, eph.end_unix)
+    if end < start:
+        return {"events": []}
+    if end - start > MAX_SPAN_YEARS * 31_557_600:
+        raise HTTPException(422, f"intervalo máximo: {MAX_SPAN_YEARS} anos")
+    return {"events": state["events"].between(start, end)}
+
+
+@app.get("/api/textures/manifest")
+def textures_manifest() -> dict:
+    m = textures.load_manifest()
+    if m is None:
+        raise HTTPException(404, "texturas não preparadas: rode python -m app.prepare")
+    return m
+
+
+@app.get("/api/textures/{name}")
+def texture(name: str) -> FileResponse:
+    path = textures.texture_path(name)
+    if path is None:
+        raise HTTPException(404, "textura não encontrada")
+    return FileResponse(path, headers={"Cache-Control": "public, max-age=604800"})
 
 
 def _asteroids() -> tuple[dict, bytes]:

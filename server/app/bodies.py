@@ -37,11 +37,29 @@ class Body:
     def rotation_period_h(self) -> float:
         return 360.0 / self.wdot_deg_per_day * 24.0
 
+    @property
+    def radii_km(self) -> tuple[float, float]:
+        """(equatorial, polar), IAU WGCCRE 2015. Os gigantes gasosos são bem achatados."""
+        return RADII_KM.get(self.id, (self.radius_km, self.radius_km))
+
     def to_dict(self) -> dict:
         d = asdict(self)
         d["mass_kg"] = self.mass_kg
         d["rotation_period_h"] = self.rotation_period_h
+        d["equatorial_radius_km"], d["polar_radius_km"] = self.radii_km
         return d
+
+
+# Raios equatorial e polar (km), IAU WGCCRE 2015 (Archinal et al. 2018).
+RADII_KM = {
+    "mercury": (2_440.53, 2_438.26),
+    "earth": (6_378.1366, 6_356.7519),
+    "mars": (3_396.19, 3_376.20),
+    "jupiter": (71_492.0, 66_854.0),
+    "saturn": (60_268.0, 54_364.0),
+    "uranus": (25_559.0, 24_973.0),
+    "neptune": (24_764.0, 24_341.0),
+}
 
 
 BODIES: list[Body] = [

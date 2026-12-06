@@ -3,30 +3,56 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Universe</title>
+    <meta name="color-scheme" content="dark" />
+    <title>Universe — o Sistema Solar, agora</title>
   </head>
   <body>
     <canvas id="view"></canvas>
     <div id="labels"></div>
+    <div id="vignette"></div>
 
-    <header id="brand">
+    <div id="letterbox" aria-hidden="true">
+      <div class="bar top"><div id="cine-date"></div></div>
+      <div class="bar bottom"></div>
+    </div>
+    <div id="caption" aria-live="polite">
+      <div id="cap-kicker"></div>
+      <div id="cap-title"></div>
+      <div id="cap-sub"></div>
+    </div>
+    <div id="titlecard">
       <h1>Universe</h1>
-      <p id="brand-sub">Sistema Solar · efemérides JPL DE440s · céu Hipparcos</p>
+      <p>O Sistema Solar, agora</p>
+      <p class="small">posições reais da NASA/JPL · mapas da NASA, ESA e Solar System Scope</p>
+    </div>
+
+    <header id="brand" class="ui">
+      <h1>Universe</h1>
+      <p id="brand-sub">Sistema Solar · efemérides JPL DE440s</p>
     </header>
 
-    <div id="sidebar">
+    <nav id="modes" class="ui">
+      <button id="m-cinema" title="Modo cinema: barras, câmera flutuando, sem interface"><kbd>C</kbd> Cinema</button>
+      <button id="m-tour" title="Tour guiado pelo Sistema Solar"><kbd>T</kbd> Tour</button>
+      <button id="m-events" title="Eclipses, trânsitos, oposições e conjunções reais"><kbd>E</kbd> Eventos</button>
+      <button id="m-hide" title="Esconder a interface"><kbd>H</kbd> Ocultar</button>
+      <button id="m-credits" title="Fontes dos dados e licenças">Créditos</button>
+    </nav>
+
+    <div id="sidebar" class="ui">
       <nav id="bodies" class="panel">
         <h2>Corpos</h2>
         <ul id="body-list"></ul>
-        <button id="overview" class="wide">Visão geral</button>
+        <button id="overview" class="wide" title="Visão geral (O)">Visão geral</button>
       </nav>
 
       <div id="toggles" class="panel">
         <h2>Exibir</h2>
         <label><input type="checkbox" id="t-orbits" checked /> Órbitas</label>
         <label><input type="checkbox" id="t-labels" checked /> Rótulos</label>
-        <label><input type="checkbox" id="t-stars" checked /> Estrelas</label>
+        <label><input type="checkbox" id="t-stars" checked /> Estrelas (Hipparcos)</label>
         <label><input type="checkbox" id="t-starnames" /> Nomes das estrelas</label>
+        <label><input type="checkbox" id="t-milky" checked /> Via Láctea (Gaia)</label>
         <h2>Asteroides</h2>
         <div id="asteroid-groups"></div>
         <div id="asteroid-perf" class="hint"></div>
@@ -35,16 +61,26 @@
           <input type="checkbox" id="t-ghosts" /> Integrador × JPL (fantasmas)</label>
         <label title="Correção pós-newtoniana do Sol (precessão de Mercúrio etc.)">
           <input type="checkbox" id="t-relativity" checked /> Relatividade geral</label>
+        <div id="ghost-hint" class="hint"></div>
       </div>
     </div>
 
-    <aside id="info" class="panel">
+    <aside id="info" class="panel ui">
       <h2 id="info-title"></h2>
       <p id="info-note"></p>
       <dl id="info-rows"></dl>
     </aside>
 
-    <footer id="timebar" class="panel">
+    <aside id="events" class="panel ui hidden">
+      <header>
+        <h2>Eventos reais</h2>
+        <button id="events-close" title="Fechar (E)">×</button>
+      </header>
+      <p class="hint">Calculados pelo servidor com as efemérides do JPL. Clique para ver acontecer.</p>
+      <ol id="event-list"></ol>
+    </aside>
+
+    <footer id="timebar" class="panel ui">
       <div class="time">
         <div id="date-utc"></div>
         <div id="date-local"></div>
@@ -59,7 +95,19 @@
       </div>
     </footer>
 
+    <div id="perf" class="ui hint"></div>
+    <div id="keys" class="ui hint">arraste para girar · roda para zoom · 0–9 e L: corpos · F: reenquadrar · O: visão geral · espaço: pausa</div>
+
+    <div id="credits" class="modal hidden">
+      <div class="panel">
+        <h2>Créditos e dados</h2>
+        <ul id="credit-list"></ul>
+        <button id="credits-close">Fechar</button>
+      </div>
+    </div>
+
     <div id="status"></div>
+    <div id="toast"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

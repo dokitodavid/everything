@@ -46,6 +46,11 @@ export class EphemerisCache {
     return best;
   }
 
+  /** Há dados para o instante t? */
+  has(t: number): boolean {
+    return this.find(t) !== undefined;
+  }
+
   /** Chamado a cada quadro: garante dados para o instante atual e pré-carrega à frente. */
   update(t: number, rate: number): void {
     if (this.pending) return;

@@ -1,113 +1,219 @@
 /**
- * Nuvem de asteroides reais (JPL SBDB), propagada pelo núcleo C++ em WebAssembly.
+ * Nuvem de asteroides reais (JPL SBDB), propagada direto na GPU.
  *
- * Cada quadro: o C++ resolve a equação de Kepler para ~128 mil órbitas e devolve as
- * posições heliocêntricas; aqui elas viram pontos na GPU, centrados no Sol.
+ * Cada vértice carrega a sua órbita de Kepler (base perifocal já multiplicada pelos semieixos)
+ * e o shader resolve a equação de Kepler, ~128 mil vezes por quadro, sem custo para a CPU e
+ * sem enviar posições pela memória. A anomalia média de referência é atualizada em float64 na
+ * CPU de tempos em tempos ("rebase"), para o float32 da GPU nunca perder precisão.
  */
 import * as THREE from "three";
 import type { AsteroidData } from "../api";
-import type { AsteroidField, UniverseCore } from "../wasm/universe_core";
 
+/**
+ * Grupos de exibição. A seleção do catálogo é "H < 15 + todos os NEOs": os ~38 mil NEOs são quase
+ * todos pequenos (centenas de metros), então entram mais finos e translúcidos que o cinturão
+ * (só corpos de quilômetros) — senão viram uma mancha que esconde o resto.
+ */
 export const GROUPS = [
-  { id: "neo", label: "Próximos da Terra (NEOs)", color: "#ff8a3d", codes: ["IEO", "ATE", "APO", "AMO"] },
-  { id: "belt", label: "Cinturão principal", color: "#8fa3bf", codes: ["MCA", "IMB", "MBA", "OMB", "AST"] },
-  { id: "trojan", label: "Troianos de Júpiter", color: "#7fd18b", codes: ["TJN"] },
-  { id: "outer", label: "Centauros e transnetunianos", color: "#b48cff", codes: ["CEN", "TNO"] },
+  { id: "neo", label: "Próximos da Terra (NEOs)", color: "#ff9a55", alpha: 0.3, size: 1.25, codes: ["IEO", "ATE", "APO", "AMO"] },
+  { id: "belt", label: "Cinturão principal", color: "#9fb0c8", alpha: 0.55, size: 1.5, codes: ["MCA", "IMB", "MBA", "OMB", "AST"] },
+  { id: "trojan", label: "Troianos de Júpiter", color: "#86d892", alpha: 0.75, size: 1.6, codes: ["TJN"] },
+  { id: "outer", label: "Centauros e transnetunianos", color: "#b99aff", alpha: 0.9, size: 1.9, codes: ["CEN", "TNO"] },
 ] as const;
 export type GroupId = (typeof GROUPS)[number]["id"];
 
 const MAX_CLASSES = 16;
+const TAU = Math.PI * 2;
+const DAY = 86_400;
+const YEAR = 365.25 * DAY;
 
 export interface AsteroidLabel {
   index: number;
+  name: string;
   el: HTMLDivElement;
+}
+
+interface Orbit {
+  a: number;
+  e: number;
+  n: number; // rad/s
+  m0: number; // anomalia média na época (rad)
+  P: [number, number, number];
+  Q: [number, number, number];
+}
+
+function perifocal(i: number, raan: number, argp: number): { P: [number, number, number]; Q: [number, number, number] } {
+  const cO = Math.cos(raan), sO = Math.sin(raan);
+  const cw = Math.cos(argp), sw = Math.sin(argp);
+  const ci = Math.cos(i), si = Math.sin(i);
+  return {
+    P: [cO * cw - sO * sw * ci, sO * cw + cO * sw * ci, sw * si],
+    Q: [-cO * sw - sO * cw * ci, -sO * sw + cO * cw * ci, cw * si],
+  };
+}
+
+/** Kepler em float64 (para os rótulos): mesmo método do shader, com mais iterações. */
+function solveKepler(M: number, e: number): number {
+  M = ((M % TAU) + TAU) % TAU;
+  let E = M + 0.85 * e * Math.sign(Math.sin(M) || 1);
+  for (let k = 0; k < 12; k++) {
+    const f = E - e * Math.sin(E) - M;
+    E -= f / (1 - e * Math.cos(E));
+    if (Math.abs(f) < 1e-13) break;
+  }
+  return E;
 }
 
 export class AsteroidCloud {
   readonly points: THREE.Points;
   readonly labels: AsteroidLabel[] = [];
   readonly count: number;
-  private readonly field: AsteroidField;
-  private readonly positions: Float32Array;
-  private readonly attr: THREE.BufferAttribute;
   private readonly visible: Float32Array;
   private readonly groupOfClass: number[];
-  private lastT = NaN;
-  private lastRealMs = -Infinity;
-  lastMs = 0; // tempo gasto pelo C++ no último quadro
+  private readonly n: Float64Array; // movimento médio (rad/s)
+  private readonly m0Epoch: Float64Array; // anomalia média na época do catálogo
+  private readonly m0Attr: THREE.BufferAttribute;
+  private readonly uniforms: {
+    dt: THREE.IUniform<number>;
+    colors: THREE.IUniform<THREE.Vector4[]>;
+    sizes: THREE.IUniform<number[]>;
+    visible: THREE.IUniform<number[]>;
+    pixelRatio: THREE.IUniform<number>;
+    opacity: THREE.IUniform<number>;
+  };
+  private readonly labelOrbits: Orbit[];
+  private base = NaN; // instante (unix s) da anomalia de referência enviada à GPU
+  rebaseCount = 0;
 
-  constructor(core: UniverseCore, private data: AsteroidData, gmSun: number, labelLayer: HTMLElement) {
-    this.count = data.meta.count;
-    this.field = new core.AsteroidField(this.count);
-    this.field.elements().set(data.elements);
-    this.field.prepare(gmSun);
+  /**
+   * lite: sem GPU de verdade (WARP, SwiftShader), pontos com tamanho viram "sprites" emulados e
+   * custam ~0,6 µs cada — 75 ms por quadro para o catálogo inteiro. Pixels nativos custam ~5×
+   * menos, com quase o mesmo visual numa tela de densidade 1.
+   */
+  constructor(private readonly data: AsteroidData, gmSun: number, labelLayer: HTMLElement, readonly lite = false) {
+    const n = (this.count = data.meta.count);
+    const el = data.elements;
+    const pa = new Float32Array(n * 3);
+    const qb = new Float32Array(n * 3);
+    const em = new Float32Array(n * 2); // e, n·1e7 (escala para o float32 do atributo não importar)
+    this.n = new Float64Array(n);
+    this.m0Epoch = new Float64Array(n);
+    for (let k = 0; k < n; k++) {
+      const a = el[k * 6], e = el[k * 6 + 1];
+      const { P, Q } = perifocal(el[k * 6 + 2], el[k * 6 + 3], el[k * 6 + 4]);
+      const b = a * Math.sqrt(Math.max(0, 1 - e * e));
+      pa.set([P[0] * a, P[1] * a, P[2] * a], k * 3);
+      qb.set([Q[0] * b, Q[1] * b, Q[2] * b], k * 3);
+      const nk = Math.sqrt(gmSun / (a * a * a));
+      this.n[k] = nk;
+      this.m0Epoch[k] = el[k * 6 + 5];
+      em[k * 2] = e;
+      em[k * 2 + 1] = nk * 1e7;
+    }
 
     // classe SBDB -> grupo de exibição
     this.groupOfClass = data.meta.classes.map((c) => GROUPS.findIndex((g) => (g.codes as readonly string[]).includes(c.code)));
-    const colors = new Float32Array(MAX_CLASSES * 3);
     this.visible = new Float32Array(MAX_CLASSES).fill(1);
-    data.meta.classes.forEach((_, k) => {
-      const c = new THREE.Color(GROUPS[Math.max(0, this.groupOfClass[k])].color);
-      colors.set([c.r, c.g, c.b], k * 3);
+    // o shader escreve direto na tela (sem conversão de cor): passa a cor já em sRGB
+    const style = (k: number) => GROUPS[Math.max(0, this.groupOfClass[k] ?? 0)];
+    const rgb = { r: 0, g: 0, b: 0 };
+    const colors = Array.from({ length: MAX_CLASSES }, (_, k) => {
+      new THREE.Color(style(k).color).getRGB(rgb, THREE.SRGBColorSpace);
+      return new THREE.Vector4(rgb.r, rgb.g, rgb.b, style(k).alpha);
     });
+    const sizes = Array.from({ length: MAX_CLASSES }, (_, k) => style(k).size);
 
-    this.positions = new Float32Array(this.count * 3);
-    this.attr = new THREE.BufferAttribute(this.positions, 3);
-    this.attr.setUsage(THREE.DynamicDrawUsage);
     const geom = new THREE.BufferGeometry();
-    geom.setAttribute("position", this.attr);
+    geom.setAttribute("position", new THREE.BufferAttribute(pa, 3)); // = P·a (só para o three.js ter "position")
+    geom.setAttribute("qb", new THREE.BufferAttribute(qb, 3));
+    geom.setAttribute("em", new THREE.BufferAttribute(em, 2));
+    this.m0Attr = new THREE.BufferAttribute(new Float32Array(n), 1);
+    this.m0Attr.setUsage(THREE.DynamicDrawUsage);
+    geom.setAttribute("m0", this.m0Attr);
     geom.setAttribute("cls", new THREE.BufferAttribute(Float32Array.from(data.classes), 1));
 
+    this.uniforms = {
+      dt: { value: 0 },
+      colors: { value: colors },
+      sizes: { value: sizes },
+      visible: { value: Array.from(this.visible) },
+      pixelRatio: { value: 1 },
+      opacity: { value: 1 },
+    };
     const mat = new THREE.ShaderMaterial({
-      uniforms: {
-        colors: { value: Array.from({ length: MAX_CLASSES }, (_, k) => new THREE.Vector3(colors[k * 3], colors[k * 3 + 1], colors[k * 3 + 2])) },
-        visible: { value: Array.from(this.visible) },
-        pixelRatio: { value: window.devicePixelRatio },
-      },
+      uniforms: this.uniforms,
+      defines: lite ? { LITE: "" } : {},
       vertexShader: /* glsl */ `
         #include <common>
         #include <logdepthbuf_pars_vertex>
+        attribute vec3 qb;
+        attribute vec2 em;
+        attribute float m0;
         attribute float cls;
-        uniform vec3 colors[${MAX_CLASSES}];
+        uniform float dt;
+        uniform vec4 colors[${MAX_CLASSES}];
+        uniform float sizes[${MAX_CLASSES}];
         uniform float visible[${MAX_CLASSES}];
         uniform float pixelRatio;
-        varying vec3 vColor;
-        varying float vVisible;
+        varying vec4 vColor;
         void main() {
           int k = int(cls + 0.5);
+          if (visible[k] < 0.5) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);  // fora da tela: descartado
+            #ifndef LITE
+              gl_PointSize = 0.0;
+            #endif
+            return;
+          }
+          float e = em.x;
+          float M = mod(m0 + em.y * 1e-7 * dt, 6.2831853);
+          // Kepler: chute de Danby + Newton
+          float E = M + 0.85 * e * sign(sin(M) + 1e-9);
+          for (int i = 0; i < 6; i++) {
+            E -= (E - e * sin(E) - M) / (1.0 - e * cos(E));
+          }
+          vec3 ecl = position * (cos(E) - e) + qb * sin(E);   // km, eclíptico, heliocêntrico
+          vec3 p = vec3(ecl.x, ecl.z, -ecl.y);                  // eclíptico -> cena
+          vec4 mv = modelViewMatrix * vec4(p, 1.0);
+          gl_Position = projectionMatrix * mv;
           vColor = colors[k];
-          vVisible = visible[k];
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-          gl_PointSize = vVisible > 0.5 ? 1.7 * pixelRatio : 0.0;
+          #ifndef LITE
+            gl_PointSize = sizes[k] * pixelRatio;
+          #endif
           #include <logdepthbuf_vertex>
         }`,
       fragmentShader: /* glsl */ `
         #include <logdepthbuf_pars_fragment>
-        varying vec3 vColor;
-        varying float vVisible;
+        uniform float opacity;
+        varying vec4 vColor;
         void main() {
           #include <logdepthbuf_fragment>
-          if (vVisible < 0.5) discard;
-          vec2 d = gl_PointCoord - 0.5;
-          float a = smoothstep(0.5, 0.15, length(d));
-          gl_FragColor = vec4(vColor, a * 0.8);
+          #ifdef LITE
+            float a = 0.8;
+          #else
+            float a = smoothstep(0.5, 0.15, length(gl_PointCoord - 0.5));
+          #endif
+          gl_FragColor = vec4(vColor.rgb, a * vColor.a * opacity);
         }`,
       transparent: true,
       depthWrite: false,
     });
     this.points = new THREE.Points(geom, mat);
     this.points.frustumCulled = false;
-    // as posições chegam em coordenadas eclípticas; (x,y,z) -> (x,z,−y) é uma rotação de −90° em X
-    this.points.rotation.x = -Math.PI / 2;
 
-    for (const n of data.meta.named) {
-      const el = document.createElement("div");
-      el.className = "label label-asteroid";
-      el.textContent = n.name;
-      el.title = `${n.name} — ${data.meta.classes.find((c) => c.code === n.class)?.label ?? n.class}` +
-        (n.diameter_km ? `, ~${Math.round(n.diameter_km)} km` : "") + `, H = ${n.H}`;
-      labelLayer.appendChild(el);
-      this.labels.push({ index: n.index, el });
+    this.labelOrbits = [];
+    for (const nm of data.meta.named) {
+      const k = nm.index;
+      const { P, Q } = perifocal(el[k * 6 + 2], el[k * 6 + 3], el[k * 6 + 4]);
+      const a = el[k * 6];
+      this.labelOrbits.push({ a, e: el[k * 6 + 1], n: Math.sqrt(gmSun / (a * a * a)), m0: el[k * 6 + 5], P, Q });
+      const div = document.createElement("div");
+      div.className = "label label-asteroid";
+      div.textContent = nm.name;
+      div.title = `${nm.name} — ${data.meta.classes.find((c) => c.code === nm.class)?.label ?? nm.class}` +
+        (nm.diameter_km ? `, ~${Math.round(nm.diameter_km)} km` : "") + `, H = ${nm.H}`;
+      labelLayer.appendChild(div);
+      this.labels.push({ index: k, name: nm.name, el: div });
     }
   }
 
@@ -116,7 +222,7 @@ export class AsteroidCloud {
     this.groupOfClass.forEach((gi, k) => {
       if (gi === g) this.visible[k] = on ? 1 : 0;
     });
-    (this.points.material as THREE.ShaderMaterial).uniforms.visible.value = Array.from(this.visible);
+    this.uniforms.visible.value = Array.from(this.visible);
   }
 
   isIndexVisible(index: number): boolean {
@@ -124,28 +230,37 @@ export class AsteroidCloud {
   }
 
   /**
-   * Propaga todas as órbitas até o instante t (unix s). Em tempo real um asteroide anda
-   * poucos km por quadro; só recalcula quando o tempo simulado avançou o bastante
-   * (1 min) ou depois de 1 s real.
+   * Só um uniform por quadro. A anomalia de referência é refeita quando o intervalo até ela
+   * passa de alguns segundos de reprodução (mín. 30 dias, máx. 5 anos): assim o float32 do
+   * shader multiplica sempre um dt pequeno.
    */
-  update(t: number, nowMs: number): void {
-    const sinceMs = nowMs - this.lastRealMs;
-    if (Math.abs(t - this.lastT) < 60 && sinceMs < 1000) return;
-    // Orçamento adaptativo: o C++ não ocupa mais de ~1/3 do tempo real. Se o último
-    // cálculo levou 8 ms, o próximo espera 24 ms (≈ 40 Hz), deixando o quadro para o render.
-    if (sinceMs < 3 * this.lastMs) return;
-    this.lastT = t;
-    this.lastRealMs = nowMs;
-    const t0 = performance.now();
-    const view = this.field.propagate(t - this.data.meta.epoch_unix);
-    this.positions.set(view);
-    this.lastMs = performance.now() - t0;
-    this.attr.needsUpdate = true;
+  update(t: number, rate: number, pixelRatio: number, opacity = 1): void {
+    const window = Math.min(5 * YEAR, Math.max(30 * DAY, Math.abs(rate) * 2));
+    if (!(Math.abs(t - this.base) < window)) this.rebase(t);
+    this.uniforms.dt.value = t - this.base;
+    this.uniforms.pixelRatio.value = pixelRatio;
+    this.uniforms.opacity.value = opacity;
+    this.points.visible = opacity > 0.01;
   }
 
-  /** Posição heliocêntrica atual (km, eclíptico) do asteroide `index`. */
-  eclipticPosition(index: number): [number, number, number] {
-    const p = this.positions;
-    return [p[index * 3], p[index * 3 + 1], p[index * 3 + 2]];
+  private rebase(t: number): void {
+    const arr = this.m0Attr.array as Float32Array;
+    const dt = t - this.data.meta.epoch_unix;
+    for (let k = 0; k < this.count; k++) {
+      const m = (this.m0Epoch[k] + this.n[k] * dt) % TAU;
+      arr[k] = m < 0 ? m + TAU : m;
+    }
+    this.m0Attr.needsUpdate = true;
+    this.base = t;
+    this.rebaseCount++;
+  }
+
+  /** Posição heliocêntrica (km, eclíptico) de um asteroide rotulado, em float64. */
+  labelPosition(i: number, t: number): [number, number, number] {
+    const o = this.labelOrbits[i];
+    const E = solveKepler(o.m0 + o.n * (t - this.data.meta.epoch_unix), o.e);
+    const x = o.a * (Math.cos(E) - o.e);
+    const y = o.a * Math.sqrt(1 - o.e * o.e) * Math.sin(E);
+    return [o.P[0] * x + o.Q[0] * y, o.P[1] * x + o.Q[1] * y, o.P[2] * x + o.Q[2] * y];
   }
 }
