@@ -161,9 +161,12 @@ export function createPlanetMaterial(o: PlanetOptions): THREE.ShaderMaterial & {
         vec3 east = vec3(P.z, 0.0, -P.x) / cosLat;
         vec3 north = cross(P, east);
 
-        // relevo: a declividade inclina a normal (leste, norte)
-        vec2 slope = textureGrad(reliefMap, uv, dx, dy).rg * 2.0 - 1.0;
-        vec3 Nobj = normalize(P + relief * (slope.x * east + slope.y * north));
+        // relevo: a declividade inclina a normal (leste, norte); sem mapa de relevo, nem lê
+        vec3 Nobj = P;
+        if (relief > 0.0) {
+          vec2 slope = textureGrad(reliefMap, uv, dx, dy).rg * 2.0 - 1.0;
+          Nobj = normalize(P + relief * (slope.x * east + slope.y * north));
+        }
 
         vec3 N = normalize(normalMatrix * Nobj);
         vec3 Ng = normalize(normalMatrix * P);
@@ -179,22 +182,21 @@ export function createPlanetMaterial(o: PlanetOptions): THREE.ShaderMaterial & {
         float vis = sunVisibility(vPosV);
 
         #ifdef RING_SHADOW
-          // raio do ponto até o Sol cruzando o plano dos anéis (y = 0 no referencial do planeta)
-          if (abs(sunDirLocal.y) > 1e-4) {
-            float t = -P.y / sunDirLocal.y;
-            if (t > 0.0) {
-              float r = length((P + sunDirLocal * t).xz);
-              float u = (r - ringInner) / (ringOuter - ringInner);
-              if (u > 0.0 && u < 1.0) vis *= 1.0 - 0.92 * texture2D(ringMap, vec2(u, 0.5)).a;
-            }
-          }
+          // raio do ponto até o Sol cruzando o plano dos anéis (y = 0 no referencial do planeta).
+          // Derivadas fora do "if": dentro dele, as implícitas do mipmap seriam indefinidas
+          float sy = abs(sunDirLocal.y) > 1e-4 ? sunDirLocal.y : 1e-4;
+          float tr = -P.y / sy;
+          float ru = (length((P + sunDirLocal * tr).xz) - ringInner) / (ringOuter - ringInner);
+          float rdx = dFdx(ru), rdy = dFdy(ru);
+          if (tr > 0.0 && ru > 0.0 && ru < 1.0)
+            vis *= 1.0 - 0.92 * textureGrad(ringMap, vec2(ru, 0.5), vec2(rdx, 0.0), vec2(rdy, 0.0)).a;
         #endif
 
         float shade;
         #if defined(REGOLITH)
           shade = mu0 > 0.0 ? 2.0 * mu0 / (mu0 + mu) : 0.0;          // Lommel–Seeliger
         #elif defined(GAS)
-          shade = mu0 > 0.0 ? pow(mu0, 1.15) * pow(mu, 0.15) : 0.0;  // Minnaert, k = 1,15
+          shade = mu0 > 0.0 ? mu0 * pow(mu0 * mu, 0.15) : 0.0;     // Minnaert, k = 1,15: μ0^k·μ^(k−1)
         #else
           shade = max(mu0, 0.0);                                    // Lambert
         #endif
@@ -202,13 +204,18 @@ export function createPlanetMaterial(o: PlanetOptions): THREE.ShaderMaterial & {
 
         vec3 color;
         #ifdef EARTH
+          // (cada leitura de textura só onde aparece: sem GPU, são o grosso do custo por pixel)
           vec3 n = P;
           float cloud = smoothstep(0.1, 0.9, dot(textureGrad(cloudMap, uv, dx, dy), cloudChannel)) * cloudMix;
-          // sombra das nuvens: a nuvem que tapa o Sol fica deslocada na direção dele
-          float m0 = max(dot(n, sunDirLocal), 0.08);
-          vec3 tang = sunDirLocal - n * dot(n, sunDirLocal);
-          vec2 off = vec2(dot(tang, east) / (max(cosLat, 0.05) * 6.2831853), dot(tang, north) / 3.1415927) * (0.0025 / m0);
-          float cshadow = smoothstep(0.1, 0.9, dot(textureGrad(cloudMap, uv + off, dx, dy), cloudChannel)) * cloudMix;
+          float mu0g = dot(Ng, L);
+          // sombra das nuvens, só no lado de dia: a nuvem que tapa o Sol fica deslocada na direção dele
+          float cshadow = 0.0;
+          if (shade > 0.0) {
+            float m0 = max(dot(n, sunDirLocal), 0.08);
+            vec3 tang = sunDirLocal - n * dot(n, sunDirLocal);
+            vec2 off = vec2(dot(tang, east) / (max(cosLat, 0.05) * 6.2831853), dot(tang, north) / 3.1415927) * (0.0025 / m0);
+            cshadow = smoothstep(0.1, 0.9, dot(textureGrad(cloudMap, uv + off, dx, dy), cloudChannel)) * cloudMix;
+          }
           float ocean = tex.a * mapMix * (1.0 - cloud);
           // o azul do mapa já traz o céu "embutido"; aqui o Rayleigh vem da atmosfera de verdade,
           // então o mar volta ao albedo real (~0,03–0,07): azul-marinho, não ciano
@@ -217,16 +224,17 @@ export function createPlanetMaterial(o: PlanetOptions): THREE.ShaderMaterial & {
           float lit = shade * vis * (1.0 - 0.55 * cshadow * (1.0 - cloud));
           color = surface * lit * irradiance;
           // reflexo do Sol no mar (Blinn–Phong normalizado + Fresnel de Schlick)
-          vec3 H = normalize(L + V);
-          float fres = 0.02 + 0.98 * pow(1.0 - max(dot(H, V), 0.0), 5.0);
-          float spec = pow(max(dot(Ng, H), 0.0), 240.0) * 38.0 * fres;
-          color += vec3(1.0, 0.96, 0.9) * spec * ocean * max(dot(Ng, L), 0.0) * vis * irradiance;
+          if (ocean > 0.0 && mu0g > 0.0) {
+            vec3 H = normalize(L + V);
+            float fres = 0.02 + 0.98 * pow(1.0 - max(dot(H, V), 0.0), 5.0);
+            float spec = pow(max(dot(Ng, H), 0.0), 240.0) * 38.0 * fres;
+            color += vec3(1.0, 0.96, 0.9) * spec * ocean * mu0g * vis * irradiance;
+          }
           // luzes das cidades: só no lado noturno, atenuadas pelas nuvens
-          float mu0g = dot(Ng, L);
           float night = smoothstep(0.06, -0.12, mu0g) * nightMix * (1.0 - 0.75 * cloud);
           // ponto de preto: o fundo do mapa (~1% de cinza, com blocos da compressão) viraria faixas
           // quando a exposição sobe no lado noturno; as luzes em si ficam iguais
-          color += max(textureGrad(nightMap, uv, dx, dy).rgb - 0.003, 0.0) * night * 0.045;
+          if (night > 0.0) color += max(textureGrad(nightMap, uv, dx, dy).rgb - 0.003, 0.0) * night * 0.045;
           // crepúsculo: o céu ainda iluminado manda ~1% da luz do dia logo além do terminador
           // (proporcional ao albedo: nuvens ganham um tom azulado, o mar quase nada)
           color += surface * vec3(0.5, 0.65, 1.0) * 0.012 * smoothstep(-0.1, 0.0, mu0g)

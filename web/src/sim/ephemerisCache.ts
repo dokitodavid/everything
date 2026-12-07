@@ -23,6 +23,8 @@ interface Window extends EphemerisChunk {
 export class EphemerisCache {
   private windows: Window[] = [];
   private pending: Promise<void> | null = null;
+  private retryAt = 0; // depois de um erro, espera um pouco (senão seria um pedido por quadro)
+  private failures = 0;
   lastError: string | null = null;
 
   constructor(private coverage: { start_unix: number; end_unix: number }) {}
@@ -53,7 +55,7 @@ export class EphemerisCache {
 
   /** Chamado a cada quadro: garante dados para o instante atual e pré-carrega à frente. */
   update(t: number, rate: number): void {
-    if (this.pending) return;
+    if (this.pending || performance.now() < this.retryAt) return;
     const { span, step } = this.plan(rate);
     const w = this.find(t);
     const dir = rate >= 0 ? 1 : -1;
@@ -87,10 +89,13 @@ export class EphemerisCache {
         this.windows.push({ ...chunk, end: chunk.start + chunk.step * (chunk.count - 1), bodyIndex });
         if (this.windows.length > MAX_WINDOWS) this.windows.shift();
         this.lastError = null;
+        this.failures = 0;
       })
       .catch((err: unknown) => {
         this.lastError = String(err);
         console.error(err);
+        // 1 s, 2 s, 4 s… até 15 s: o servidor pode estar reiniciando
+        this.retryAt = performance.now() + Math.min(15_000, 1000 * 2 ** this.failures++);
       })
       .finally(() => {
         this.pending = null;

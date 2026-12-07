@@ -5,6 +5,11 @@
  * inclusive os achatados). A luz do Sol que chega a cada amostra atravessa o ar e se avermelha:
  * daí o crepúsculo laranja na linha do terminador e o anel azul no limbo, de graça.
  * A mistura usa a transmitância: cor = espalhado + fundo × T.
+ *
+ * A profundidade óptica do caminho de cada amostra até o Sol vem de uma tabela pré-calculada
+ * (altitude × ângulo do Sol, como em Bruneton & Neyret 2008), não de um laço dentro do laço:
+ * 1 leitura de textura no lugar de 4 passos com 8 exponenciais. Sem GPU, isso era o item
+ * mais caro de um close da Terra (59 ms por quadro).
  */
 import * as THREE from "three";
 import { PHASE } from "./glsl";
@@ -34,6 +39,50 @@ export const ATMOSPHERES: Record<string, AtmosphereParams> = {
   pluto: { top: 1.16, hR: 50 / 1188, hM: 50 / 1188, betaR: [0.35, 0.8, 1.9], betaM: 0.4, mieColor: [0.7, 0.85, 1], g: 0.7, gain: 1.6 },
 };
 
+/** Amostras ao longo do raio de visão: 10 numa GPU, menos no modo leve (definido antes de criar). */
+export const ATMOSPHERE_QUALITY = { samples: 10 };
+
+const LUT_W = 64; // ângulo do Sol, de rente ao horizonte (x = 0) até o zênite (x = 1)
+const LUT_H = 32; // altitude, do chão (y = 0) ao topo (y = 1)
+
+/**
+ * Tabela (Rayleigh, Mie) da profundidade óptica de um ponto até o topo do ar, na direção do Sol,
+ * em raios equatoriais × densidade relativa. Mapeamentos em raiz quadrada concentram as linhas
+ * perto do chão e as colunas perto do horizonte, onde tudo muda depressa.
+ */
+function sunDepthTable(p: AtmosphereParams): THREE.DataTexture {
+  const data = new Uint16Array(LUT_W * LUT_H * 2);
+  const top = p.top, steps = 40;
+  for (let j = 0; j < LUT_H; j++) {
+    const y = j / (LUT_H - 1);
+    const r = 1 + y * y * (top - 1);
+    const muHor = -Math.sqrt(Math.max(0, 1 - 1 / (r * r)));
+    for (let i = 0; i < LUT_W; i++) {
+      const x = i / (LUT_W - 1);
+      const mu = muHor + x * x * (1 - muHor);
+      const b = r * mu;
+      const exit = -b + Math.sqrt(Math.max(0, b * b - r * r + top * top));
+      const dt = exit / steps;
+      let dR = 0, dM = 0;
+      for (let k = 0; k < steps; k++) {
+        const t = (k + 0.5) * dt;
+        const h = Math.max(0, Math.sqrt(r * r + t * t + 2 * t * b) - 1);
+        dR += Math.exp(-h / p.hR);
+        dM += Math.exp(-h / p.hM);
+      }
+      const o = (j * LUT_W + i) * 2;
+      data[o] = THREE.DataUtils.toHalfFloat(dR * dt);
+      data[o + 1] = THREE.DataUtils.toHalfFloat(dM * dt);
+    }
+  }
+  const tex = new THREE.DataTexture(data, LUT_W, LUT_H, THREE.RGFormat, THREE.HalfFloatType);
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export interface AtmosphereUniforms {
   [k: string]: THREE.IUniform;
   camLocal: THREE.IUniform<THREE.Vector3>;
@@ -48,10 +97,18 @@ export function createAtmosphere(p: AtmosphereParams): THREE.Mesh<THREE.SphereGe
     sunDirLocal: { value: new THREE.Vector3(1, 0, 0) },
     irradiance: { value: 1 },
     visibility: { value: 1 },
+    sunDepth: { value: sunDepthTable(p) },
   };
+  // densidade da poeira a partir da do ar, quando as alturas de escala permitem (uma exponencial a
+  // menos por amostra): iguais na maioria dos planetas; na Terra, H_R = 4 H_M → e^(−h/H_M) = (e^(−h/H_R))⁴
+  const ratio = p.hR / p.hM;
+  const mieFromR = Math.abs(ratio - 1) < 1e-6 ? { MIE_SAME: "" } : Math.abs(ratio - 4) < 1e-6 ? { MIE_POW4: "" } : {};
   const material = new THREE.ShaderMaterial({
     uniforms,
     defines: {
+      ...mieFromR,
+      NS: ATMOSPHERE_QUALITY.samples,
+      LUT_SIZE: `vec2(${LUT_W}.0, ${LUT_H}.0)`,
       TOP: p.top.toFixed(6),
       H_R: p.hR.toExponential(6),
       H_M: p.hM.toExponential(6),
@@ -74,8 +131,7 @@ export function createAtmosphere(p: AtmosphereParams): THREE.Mesh<THREE.SphereGe
       #include <common>
       #include <logdepthbuf_pars_fragment>
       ${PHASE}
-      #define NS 10
-      #define NL 4
+      uniform sampler2D sunDepth;
       uniform vec3 camLocal;
       uniform vec3 sunDirLocal;
       uniform float irradiance;
@@ -110,23 +166,27 @@ export function createAtmosphere(p: AtmosphereParams): THREE.Mesh<THREE.SphereGe
         vec3 sumR = vec3(0.0), sumM = vec3(0.0);
         for (int i = 0; i < NS; i++) {
           vec3 p = o + d * (t0 + (float(i) + 0.5) * ds);
-          float h = max(length(p) - 1.0, 0.0);
-          float rR = exp(-h / H_R) * ds;
-          float rM = exp(-h / H_M) * ds;
+          float r = length(p);
+          float h = max(r - 1.0, 0.0);
+          float eR = exp(-h / H_R);
+          #if defined(MIE_SAME)
+            float eM = eR;
+          #elif defined(MIE_POW4)
+            float eM = eR * eR; eM *= eM;
+          #else
+            float eM = exp(-h / H_M);
+          #endif
+          float rR = eR * ds;
+          float rM = eM * ds;
           odR += 0.5 * rR;
           odM += 0.5 * rM;
-          float q0, q1;
-          bool lit = !(sphere(p, L, 1.0, q0, q1) && q0 > 0.0);  // o planeta tapa o Sol?
-          if (lit) {
-            sphere(p, L, TOP, q0, q1);
-            float lds = q1 / float(NL);
-            float lR = 0.0, lM = 0.0;
-            for (int j = 0; j < NL; j++) {
-              float hq = max(length(p + L * ((float(j) + 0.5) * lds)) - 1.0, 0.0);
-              lR += exp(-hq / H_R) * lds;
-              lM += exp(-hq / H_M) * lds;
-            }
-            vec3 att = exp(-(BETA_R * (odR + lR) + EXT_M * (odM + lM)));
+          // o planeta tapa o Sol se o raio até ele desce abaixo do horizonte local
+          float mu = dot(p, L) / r;
+          float muHor = -sqrt(max(1.0 - 1.0 / (r * r), 0.0));
+          if (mu > muHor) {
+            vec2 xy = sqrt(clamp(vec2((mu - muHor) / (1.0 - muHor), h / (TOP - 1.0)), 0.0, 1.0));
+            vec2 l = textureLod(sunDepth, (xy * (LUT_SIZE - 1.0) + 0.5) / LUT_SIZE, 0.0).rg;
+            vec3 att = exp(-(BETA_R * (odR + l.x) + EXT_M * (odM + l.y)));
             sumR += att * rR;
             sumM += att * rM;
           }

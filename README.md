@@ -217,18 +217,43 @@ marés e as luas dos planetas externos (que o JPL modela, e aqui estão somadas 
   refeita em float64 de tempos em tempos, para o float32 da GPU não perder precisão. Antes: ~6,5 ms de WASM por quadro.
 - **Texturas sob demanda**: cada mapa só é baixado quando o corpo passa de ~14 px na tela, entra com fade
   e é liberado da GPU 30 s depois de sair de cena. A Terra chega em 4k (~3 MB com nuvens e luzes) e só troca
-  para o 8k quando ocupa boa parte da tela. O núcleo WASM só carrega quando os fantasmas são ligados.
+  para o 8k quando o raio do disco passa de ~650 px no buffer: abaixo disso o 4k (~650 texels por radiano) já
+  tem um texel por pixel. Se um download falha, a nova tentativa espera 10 s (30 s para o 8k), em vez de repetir
+  a cada quadro. O núcleo WASM só carrega quando os fantasmas são ligados.
 - **Resolução adaptativa** (quadros acima de ~24 ms baixam a densidade de pixels; folga sobe de volta) e
   **quadros ociosos**: com o tempo pausado e a câmera parada, redesenha a cada 250 ms.
 - **Modo leve automático**: sem GPU de verdade (WARP, SwiftShader, llvmpipe — máquinas virtuais, área de trabalho
-  remota, driver genérico), o WebGL roda na CPU. Aí os pontos com tamanho viram "sprites" emulados (~0,6 µs cada:
-  75 ms por quadro só nos asteroides) e o app passa a desenhar pixels nativos e sem MSAA — ~4× mais rápido.
-  Force com `?lite=1` ou `?lite=0` na URL.
+  remota, driver genérico), o WebGL roda na CPU e cada coisa custa diferente: o ANGLE emula cada ponto com
+  tamanho (~0,15 µs, e sem tamanho o ponto nem aparece no Direct3D), linhas instanciadas custam ~0,4 ms cada,
+  e cada `pow`/`exp` de tela cheia custa ~1 ms. O app então desliga o MSAA e o filtro anisotrópico, usa 6 amostras
+  na atmosfera (em vez de 10) e desenha 1 em cada 4 asteroides (mais todos os que têm nome) como segmentos de
+  1 px: o mesmo pixel por ~1/3 do custo de um ponto. Force com `?lite=1` ou `?lite=0` na URL.
+- **Shaders sem contas caras**: o brilho do Sol na lente sai de polinômios (Chebyshev para a estrela de difração,
+  quadrados sucessivos para os raios, uma fração no lugar da exponencial); a sombra de eclipse só roda nos corpos
+  que podem estar num cone de sombra (teste na CPU); a atmosfera tira a densidade de Mie da de Rayleigh quando as
+  escalas de altura são múltiplas (na Terra, a 4ª potência); a Terra só lê nuvens, luzes e reflexo onde eles
+  aparecem. A Via Láctea é uma esfera com o mapa gravado já na curva do sRGB (valor^(1/2,4), com o ponto de
+  preto e o contraste aplicados no servidor): no pixel, uma leitura e uma multiplicação.
+- **Pacote**: o three.js vai num arquivo à parte (570 kB, 140 kB gzip). Ele só muda com a versão da biblioteca,
+  então fica no cache, e cada atualização do app baixa ~105 kB (39 kB gzip).
+- **Servidor**: os dados carregados sob demanda (estrelas, asteroides, blocos de eventos) têm trava, então
+  pedidos simultâneos não refazem o mesmo trabalho; falhas de efemérides no app esperam de 1 a 15 s
+  (crescendo) antes de tentar de novo.
 - **Esferas exatas**: a malha de cada corpo é só um invólucro; o shader acha a esfera por raio, então a borda é
   perfeita em qualquer zoom sem subdividir nada. Granulação e vinheta são um único passe sem leitura da cena
   (~1 ms por quadro mesmo na CPU).
 
 Medido no C++ nativo (para referência): Kepler para os 128.271 asteroides em ~5 ms (tempo real) a ~9 ms (1 ano/s).
+
+Medido sem GPU (WARP, 1200×800, modo leve), tempo de desenho de cada parte:
+
+| Parte | Antes | Agora |
+|---|---|---|
+| Via Láctea | 8,3 ms | 3,6 ms |
+| Brilho do Sol na lente | 6,0 ms | ~3 ms |
+| Asteroides | não apareciam (bug do Direct3D); em pontos, 9,8 ms | 1,9 ms (32 mil) |
+| Terra de perto (423 px de raio): planeta / atmosfera | ~21 / ~13,5 ms | 18,7 / 12,2 ms |
+| Quadro inteiro na visão geral | — | ~18 ms |
 
 ## Controles
 

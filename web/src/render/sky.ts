@@ -28,6 +28,41 @@ export function kelvinToRgb(k: number): [number, number, number] {
   return [c(r), c(g), c(b)];
 }
 
+/**
+ * Esfera de céu em torno da câmera com as coordenadas do mapa (equiretangular, eclíptico) nos
+ * vértices: o pixel só lê a textura. Antes, cada pixel refazia o raio e chamava atan/asin
+ * (8 ms por quadro sem GPU) e o salto de longitude em ±180° desregulava o mipmap numa linha.
+ */
+function skySphere(lonSegs = 128, latSegs = 64): THREE.BufferGeometry {
+  const pos = new Float32Array((lonSegs + 1) * (latSegs + 1) * 3);
+  const uv = new Float32Array((lonSegs + 1) * (latSegs + 1) * 2);
+  let k = 0;
+  for (let j = 0; j <= latSegs; j++) {
+    const v = j / latSegs, lat = (v - 0.5) * Math.PI;
+    for (let i = 0; i <= lonSegs; i++, k++) {
+      const u = i / lonSegs, lon = (u - 0.5) * 2 * Math.PI;
+      // eclíptico (cos b cos l, cos b sen l, sen b) → cena (x, z, −y)
+      pos[k * 3] = Math.cos(lat) * Math.cos(lon);
+      pos[k * 3 + 1] = Math.sin(lat);
+      pos[k * 3 + 2] = -Math.cos(lat) * Math.sin(lon);
+      uv[k * 2] = u;
+      uv[k * 2 + 1] = v;
+    }
+  }
+  const index: number[] = [];
+  for (let j = 0; j < latSegs; j++) {
+    for (let i = 0; i < lonSegs; i++) {
+      const a = j * (lonSegs + 1) + i, b = a + lonSegs + 1;
+      index.push(a, b, a + 1, a + 1, b, b + 1);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+  g.setIndex(index);
+  return g;
+}
+
 export interface StarLabel {
   dir: THREE.Vector3;
   el: HTMLDivElement;
@@ -39,7 +74,7 @@ const GLARE = /* glsl */ `
   uniform float glare;
   float glareDim(vec2 px) {
     float r = length(px - sunPx) / resolution.y;
-    return 1.0 - min(0.97, glare * 1.6 / (1.0 + pow(r / 0.07, 2.0)));
+    return 1.0 - min(0.97, glare * 1.6 / (1.0 + r * r * 204.08)); // 1/0,07²
   }
 `;
 
@@ -55,52 +90,59 @@ export class Sky {
   };
   private readonly starGain = { value: 1 };
   private readonly milkyGain = { value: 1 };
+  private milkyPower = false; // mapa em x^(1/2,4): o ganho entra na mesma potência
   private readonly pixelRatio = { value: 1 };
 
   constructor(private readonly labelLayer: HTMLElement) {}
 
-  setMilkyWay(map: THREE.Texture): void {
-    const geom = new THREE.BufferGeometry();
-    geom.setAttribute("position", new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3));
+  /**
+   * encoding "power1/2.4": a curva de tons já vem aplicada no mapa, guardado como x^(1/2,4); o pixel
+   * chega ao sRGB com uma multiplicação e uma soma (sem GPU, a curva e a conversão de cor custavam
+   * 3,3 ms por quadro). Outro valor (mapa antigo, em raiz quadrada) refaz a curva aqui.
+   */
+  setMilkyWay(map: THREE.Texture, encoding = ""): void {
+    this.milkyPower = encoding.startsWith("power1/2.4");
     const mat = new THREE.ShaderMaterial({
+      defines: this.milkyPower ? {} : { LEGACY_SQRT: "" },
       uniforms: {
         map: { value: map },
         gain: this.milkyGain,
-        projInv: { value: new THREE.Matrix4() },
-        camWorld: { value: new THREE.Matrix4() },
         ...this.shared,
       },
       vertexShader: /* glsl */ `
-        varying vec2 vNdc;
-        void main() { vNdc = position.xy; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          // só a rotação da câmera: o céu está no infinito
+          gl_Position = (projectionMatrix * vec4(mat3(viewMatrix) * position, 1.0)).xyww;
+        }`,
       fragmentShader: /* glsl */ `
         ${GLARE}
         uniform sampler2D map;
         uniform float gain;
-        uniform mat4 projInv;
-        uniform mat4 camWorld;
-        varying vec2 vNdc;
+        varying vec2 vUv;
         void main() {
-          vec4 v = projInv * vec4(vNdc, 1.0, 1.0);
-          vec3 dir = normalize(mat3(camWorld) * normalize(v.xyz / v.w));
-          vec3 e = vec3(dir.x, -dir.z, dir.y); // cena -> eclíptico
-          float lon = atan(e.y, e.x);
-          float lat = asin(clamp(e.z, -1.0, 1.0));
-          vec3 c = texture2D(map, vec2(0.5 + lon / 6.2831853, 0.5 + lat / 3.1415927)).rgb;
-          c *= c; // o mapa vem codificado em raiz quadrada
-          // o mapa do Gaia é uma imagem "esticada" (o fundo de estrelas fracas aparece em toda
-          // parte); para virar céu: ponto de preto na mediana e o contraste de volta, preservando a cor
-          float Y = dot(c, vec3(0.2126, 0.7152, 0.0722));
-          float Yc = pow(max(Y - 0.04, 0.0) / 0.96, 1.8);
-          c = mix(vec3(Y), c, 0.8) * (Yc / max(Y, 1e-4));
-          gl_FragColor = vec4(c * gain * glareDim(gl_FragCoord.xy), 1.0);
-          #include <colorspace_fragment>
+          #ifdef LEGACY_SQRT
+            vec3 c = texture2D(map, vUv).rgb;
+            c *= c;
+            float Y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            float Yc = pow(max(Y - 0.04, 0.0) / 0.96, 1.8);
+            c = mix(vec3(Y), c, 0.8) * (Yc / max(Y, 1e-4));
+            gl_FragColor = vec4(c * gain * glareDim(gl_FragCoord.xy), 1.0);
+            #include <colorspace_fragment>
+          #else
+            // sRGB = 1,055·x^(1/2,4) − 0,055, com x^(1/2,4) = mapa × ganho^(1/2,4): exato fora do
+            // trecho linear junto do preto (< 10/255), que fica um pouco mais escuro. √ basta para o ofuscamento
+            float k = gain * sqrt(glareDim(gl_FragCoord.xy));
+            gl_FragColor = vec4(max(1.055 * k * texture2D(map, vUv).rgb - 0.055, 0.0), 1.0);
+          #endif
         }`,
       depthTest: false,
       depthWrite: false,
       toneMapped: false,
+      side: THREE.DoubleSide,
     });
-    this.milky = new THREE.Mesh(geom, mat);
+    this.milky = new THREE.Mesh(skySphere(), mat);
     this.milky.frustumCulled = false;
     this.milky.renderOrder = -2;
     this.scene.add(this.milky);
@@ -186,7 +228,7 @@ export class Sky {
     sunPx: THREE.Vector2; glare: number; width: number; height: number; pixelRatio: number;
   }): void {
     this.starGain.value = o.starGain;
-    this.milkyGain.value = o.milkyGain;
+    this.milkyGain.value = this.milkyPower ? Math.pow(o.milkyGain, 1 / 2.4) : o.milkyGain;
     this.pixelRatio.value = o.pixelRatio;
     this.shared.sunPx.value.copy(o.sunPx);
     this.shared.glare.value = o.glare;
@@ -195,12 +237,7 @@ export class Sky {
       this.stars.visible = o.showStars;
       this.stars.position.copy(camera.position);
     }
-    if (this.milky) {
-      this.milky.visible = o.showMilky;
-      const m = this.milky.material as THREE.ShaderMaterial;
-      m.uniforms.projInv.value.copy(camera.projectionMatrixInverse);
-      m.uniforms.camWorld.value.copy(camera.matrixWorld);
-    }
+    if (this.milky) this.milky.visible = o.showMilky;
   }
 
   get starDirectionsReady(): boolean {

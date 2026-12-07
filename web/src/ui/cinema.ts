@@ -1,5 +1,6 @@
 /**
- * Camada de cinema: barras de letterbox (2,39:1), vinheta, legendas e cartela de título.
+ * Camada de cinema: barras de letterbox (2,39:1), legendas e cartela de título (a vinheta e a
+ * granulação ficam no passe final do WebGL, em render/grain.ts).
  * Tudo em CSS (transições na GPU do navegador); aqui só trocamos classes e textos.
  */
 export interface Caption {

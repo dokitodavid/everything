@@ -24,11 +24,13 @@ export class TextureStore {
   readonly maxSize: number;
   pendingCount = 0;
 
-  constructor(readonly manifest: TextureManifest | null, renderer: THREE.WebGLRenderer) {
+  constructor(readonly manifest: TextureManifest | null, renderer: THREE.WebGLRenderer, lite = false) {
     this.loader = new THREE.ImageBitmapLoader();
     // premultiplyAlpha "none": a Terra guarda a máscara do oceano no alfa
     this.loader.setOptions({ imageOrientation: "flipY", premultiplyAlpha: "none", colorSpaceConversion: "none" });
-    this.anisotropy = Math.min(16, renderer.capabilities.getMaxAnisotropy());
+    // filtragem anisotrópica é quase de graça numa GPU, mas na CPU (modo leve) é o item mais caro
+    // do quadro: 16× custava 25 ms num close da Terra; 2× ainda custava 15 ms
+    this.anisotropy = lite ? 1 : Math.min(16, renderer.capabilities.getMaxAnisotropy());
     this.maxSize = renderer.capabilities.maxTextureSize;
   }
 

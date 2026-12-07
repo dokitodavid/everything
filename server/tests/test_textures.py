@@ -69,6 +69,20 @@ def test_ocean_mask_separates_sea_land_and_ice():
     assert m[1] < 0.05 and m[2] < 0.05 and m[3] < 0.05  # floresta, gelo, deserto
 
 
+# ------------------------------------------------------------------ Via Láctea
+
+def test_milky_way_curve():
+    """Fundo (abaixo do ponto de preto) vira preto, o branco continua branco, o brilho só cresce
+    com a luminância e a cor sobrevive (80%)."""
+    gray = np.linspace(0, 1, 101, dtype=np.float32)[:, None].repeat(3, axis=1)
+    out = tx.milky_way_curve(gray)
+    assert np.all(out[gray[:, 0] <= 0.04] == 0)
+    np.testing.assert_allclose(out[-1], 1, atol=1e-6)
+    assert np.all(np.diff(out[:, 0]) >= 0)
+    red = tx.milky_way_curve(np.array([[0.9, 0.3, 0.2]], np.float32))[0]
+    assert red[0] > red[1] > red[2] > 0
+
+
 # ------------------------------------------------------------------ download
 
 def test_thumbnail_url_and_name():

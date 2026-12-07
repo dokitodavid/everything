@@ -31,6 +31,18 @@ from .stars import load_bright_stars, load_star_field
 
 MAX_SAMPLES = 2001
 state: dict = {}
+# os endpoints síncronos rodam em várias threads: sem trava, dois pedidos simultâneos logo na
+# abertura (o navegador pede metadados e elementos dos asteroides juntos) carregariam tudo duas vezes
+_locks = {k: threading.Lock() for k in ("stars", "star_field", "asteroids")}
+
+
+def _lazy(key: str, loader):
+    """Carrega uma vez só; quem chega durante o carregamento espera e reaproveita."""
+    if key not in state:
+        with _locks[key]:
+            if key not in state:
+                state[key] = loader()
+    return state[key]
 
 
 def _warm_events(catalog: EventCatalog) -> None:
@@ -118,18 +130,14 @@ def ephemeris(
 
 @app.get("/api/stars/bright")
 def bright_stars() -> dict:
-    if "stars" not in state:
-        state["stars"] = load_bright_stars()
-    return state["stars"]
+    return _lazy("stars", load_bright_stars)
 
 
 @app.get("/api/stars/field")
 def star_field() -> Response:
     """Binário int16 little-endian, 5 por estrela: x, y, z (vetor unitário eclíptico × 32767),
     magnitude V × 1000, B−V × 1000. Cabeçalho X-Names: JSON {índice: nome}."""
-    if "star_field" not in state:
-        state["star_field"] = load_star_field()
-    blob, names_json, count = state["star_field"]
+    blob, names_json, count = _lazy("star_field", load_star_field)
     return Response(
         content=blob,
         media_type="application/octet-stream",
@@ -168,9 +176,7 @@ def texture(name: str) -> FileResponse:
 
 
 def _asteroids() -> tuple[dict, bytes]:
-    if "asteroids" not in state:
-        state["asteroids"] = asteroids.load()
-    return state["asteroids"]
+    return _lazy("asteroids", asteroids.load)
 
 
 @app.get("/api/asteroids/meta")

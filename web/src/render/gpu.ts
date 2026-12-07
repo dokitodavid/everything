@@ -1,7 +1,8 @@
 /**
  * O navegador tem GPU de verdade? Sem driver de vídeo (máquina virtual, área de trabalho remota,
  * driver genérico), o WebGL roda na CPU: WARP no Windows, SwiftShader no Chrome, llvmpipe no
- * Linux. Aí o app entra no "modo leve": sem MSAA e com asteroides em pixels nativos.
+ * Linux. Aí o app entra no "modo leve": sem MSAA, atmosfera com menos amostras, texturas sem
+ * filtro anisotrópico e uma amostra dos asteroides em segmentos de 1 px.
  *
  * Dá para forçar com ?lite=1 ou ?lite=0 na URL.
  */

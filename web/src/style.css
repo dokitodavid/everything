@@ -25,12 +25,7 @@ kbd {
 #labels { position: fixed; inset: 0; pointer-events: none; overflow: hidden; }
 
 /* ---------- camada de cinema ---------- */
-#vignette {
-  position: fixed; inset: 0; pointer-events: none;
-  background: radial-gradient(ellipse at center, transparent 55%, rgba(0, 0, 0, 0.32) 100%);
-  transition: opacity 1.2s var(--ease); opacity: 0.6;
-}
-body.cinema #vignette { opacity: 1; }
+/* (a vinheta fica no passe de granulação do WebGL: uma camada CSS de tela cheia custava composição a cada quadro) */
 
 #letterbox .bar {
   position: fixed; left: 0; right: 0; height: var(--bar); background: #000; pointer-events: none;
@@ -171,6 +166,7 @@ body.events-open #info { display: none; }
 #perf { position: fixed; right: 16px; bottom: 16px; pointer-events: none; }
 /* dica de teclas: uma linha discreta logo acima da barra de tempo */
 #keys { position: fixed; left: 50%; bottom: 86px; transform: translateX(-50%); pointer-events: none; white-space: nowrap; opacity: 0.75; }
+body.cinema #keys, body.ui-hidden #keys { opacity: 0; } /* o #id acima venceria a regra geral da .ui */
 
 button, input[type="datetime-local"] {
   background: rgba(150, 175, 220, 0.1); color: var(--text); border: 1px solid var(--border);

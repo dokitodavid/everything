@@ -25,6 +25,7 @@ export class LabelPlacer {
 
   place(cands: LabelCandidate[], maxCount = 80): void {
     cands.sort((a, b) => b.priority - a.priority);
+    const W = innerWidth, H = innerHeight;
     const boxes = this.boxes;
     boxes.length = 0;
     const next = new Set<HTMLElement>();
@@ -40,6 +41,8 @@ export class LabelPlacer {
       const x0 = c.x + (c.dx ?? 6);
       const y0 = c.y + (c.dy ?? -19);
       const x1 = x0 + w, y1 = y0 + h;
+      // fora da tela não conta: senão ocupava uma das vagas (maxCount) e um estilo no DOM
+      if (x1 < 0 || y1 < 0 || x0 > W || y0 > H) continue;
       let free = true;
       for (let i = 0; i < boxes.length; i += 4) {
         if (x0 < boxes[i + 2] && x1 > boxes[i] && y0 < boxes[i + 3] && y1 > boxes[i + 1]) {

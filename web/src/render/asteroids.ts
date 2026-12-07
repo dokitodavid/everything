@@ -8,6 +8,7 @@
  */
 import * as THREE from "three";
 import type { AsteroidData } from "../api";
+import { ORBIT_RESOLUTION } from "./bodyView";
 
 /**
  * Grupos de exibição. A seleção do catálogo é "H < 15 + todos os NEOs": os ~38 mil NEOs são quase
@@ -23,6 +24,8 @@ export const GROUPS = [
 export type GroupId = (typeof GROUPS)[number]["id"];
 
 const MAX_CLASSES = 16;
+/** Modo leve: desenha 1 em cada LITE_STRIDE (mais todos os que têm nome). */
+const LITE_STRIDE = 4;
 const TAU = Math.PI * 2;
 const DAY = 86_400;
 const YEAR = 365.25 * DAY;
@@ -65,14 +68,18 @@ function solveKepler(M: number, e: number): number {
 }
 
 export class AsteroidCloud {
-  readonly points: THREE.Points;
+  /** Pontos com GPU; no modo leve, segmentos de 1 px (ver o construtor). */
+  readonly object: THREE.Points | THREE.LineSegments;
   readonly labels: AsteroidLabel[] = [];
   readonly count: number;
+  readonly drawn: number; // quantos vão para a tela (no modo leve, uma amostra)
   private readonly visible: Float32Array;
   private readonly groupOfClass: number[];
+  // por asteroide desenhado (no modo leve, só os da amostra)
   private readonly n: Float64Array; // movimento médio (rad/s)
   private readonly m0Epoch: Float64Array; // anomalia média na época do catálogo
   private readonly m0Attr: THREE.BufferAttribute;
+  private readonly verts: number; // vértices por asteroide: 1 (ponto) ou 2 (segmento)
   private readonly uniforms: {
     dt: THREE.IUniform<number>;
     colors: THREE.IUniform<THREE.Vector4[]>;
@@ -80,35 +87,56 @@ export class AsteroidCloud {
     visible: THREE.IUniform<number[]>;
     pixelRatio: THREE.IUniform<number>;
     opacity: THREE.IUniform<number>;
+    resolution: THREE.IUniform<THREE.Vector2>;
   };
   private readonly labelOrbits: Orbit[];
   private base = NaN; // instante (unix s) da anomalia de referência enviada à GPU
   rebaseCount = 0;
 
   /**
-   * lite: sem GPU de verdade (WARP, SwiftShader), pontos com tamanho viram "sprites" emulados e
-   * custam ~0,6 µs cada — 75 ms por quadro para o catálogo inteiro. Pixels nativos custam ~5×
-   * menos, com quase o mesmo visual numa tela de densidade 1.
+   * lite: sem GPU de verdade (WARP, SwiftShader), o ANGLE emula cada ponto (~0,15 µs mesmo com 1 px;
+   * e sem gl_PointSize o ponto nem aparece no Direct3D). Ali um segmento de 1 px pinta o mesmo
+   * pixel por ~1/3 do custo: cada asteroide vira dois vértices iguais e o shader empurra o segundo
+   * um pixel para a direita (sem instâncias, que no ANGLE com linhas custam ~0,4 ms cada). Mesmo
+   * assim o catálogo inteiro pesaria: vai uma amostra uniforme (1 em 4) e todos os que têm nome,
+   * um pouco mais fortes, para o cinturão ter o mesmo peso na imagem.
    */
   constructor(private readonly data: AsteroidData, gmSun: number, labelLayer: HTMLElement, readonly lite = false) {
-    const n = (this.count = data.meta.count);
+    const count = (this.count = data.meta.count);
     const el = data.elements;
-    const pa = new Float32Array(n * 3);
-    const qb = new Float32Array(n * 3);
-    const em = new Float32Array(n * 2); // e, n·1e7 (escala para o float32 do atributo não importar)
-    this.n = new Float64Array(n);
-    this.m0Epoch = new Float64Array(n);
-    for (let k = 0; k < n; k++) {
+    let pick: number[] | null = null;
+    if (lite) {
+      const named = new Set(data.meta.named.map((nm) => nm.index));
+      pick = [];
+      for (let k = 0; k < count; k++) if (k % LITE_STRIDE === 0 || named.has(k)) pick.push(k);
+    }
+    const m = (this.drawn = pick ? pick.length : count);
+    const rep = (this.verts = lite ? 2 : 1);
+    const pa = new Float32Array(m * rep * 3);
+    const qb = new Float32Array(m * rep * 3);
+    const em = new Float32Array(m * rep * 2); // e, n·1e7 (escala para o float32 do atributo não importar)
+    const cls = new Float32Array(m * rep);
+    this.n = new Float64Array(m);
+    this.m0Epoch = new Float64Array(m);
+    for (let s = 0; s < m; s++) {
+      const k = pick ? pick[s] : s;
       const a = el[k * 6], e = el[k * 6 + 1];
       const { P, Q } = perifocal(el[k * 6 + 2], el[k * 6 + 3], el[k * 6 + 4]);
       const b = a * Math.sqrt(Math.max(0, 1 - e * e));
-      pa.set([P[0] * a, P[1] * a, P[2] * a], k * 3);
-      qb.set([Q[0] * b, Q[1] * b, Q[2] * b], k * 3);
       const nk = Math.sqrt(gmSun / (a * a * a));
-      this.n[k] = nk;
-      this.m0Epoch[k] = el[k * 6 + 5];
-      em[k * 2] = e;
-      em[k * 2 + 1] = nk * 1e7;
+      this.n[s] = nk;
+      this.m0Epoch[s] = el[k * 6 + 5];
+      for (let v = s * rep; v < (s + 1) * rep; v++) {
+        pa[v * 3] = P[0] * a;
+        pa[v * 3 + 1] = P[1] * a;
+        pa[v * 3 + 2] = P[2] * a;
+        qb[v * 3] = Q[0] * b;
+        qb[v * 3 + 1] = Q[1] * b;
+        qb[v * 3 + 2] = Q[2] * b;
+        em[v * 2] = e;
+        em[v * 2 + 1] = nk * 1e7;
+        cls[v] = data.classes[k];
+      }
     }
 
     // classe SBDB -> grupo de exibição
@@ -127,10 +155,15 @@ export class AsteroidCloud {
     geom.setAttribute("position", new THREE.BufferAttribute(pa, 3)); // = P·a (só para o three.js ter "position")
     geom.setAttribute("qb", new THREE.BufferAttribute(qb, 3));
     geom.setAttribute("em", new THREE.BufferAttribute(em, 2));
-    this.m0Attr = new THREE.BufferAttribute(new Float32Array(n), 1);
+    this.m0Attr = new THREE.BufferAttribute(new Float32Array(m * rep), 1);
     this.m0Attr.setUsage(THREE.DynamicDrawUsage);
     geom.setAttribute("m0", this.m0Attr);
-    geom.setAttribute("cls", new THREE.BufferAttribute(Float32Array.from(data.classes), 1));
+    geom.setAttribute("cls", new THREE.BufferAttribute(cls, 1));
+    if (lite) {
+      const end = new Float32Array(m * 2); // 0 no primeiro vértice do segmento, 1 no segundo
+      for (let s = 0; s < m; s++) end[s * 2 + 1] = 1;
+      geom.setAttribute("end", new THREE.BufferAttribute(end, 1));
+    }
 
     this.uniforms = {
       dt: { value: 0 },
@@ -139,6 +172,7 @@ export class AsteroidCloud {
       visible: { value: Array.from(this.visible) },
       pixelRatio: { value: 1 },
       opacity: { value: 1 },
+      resolution: ORBIT_RESOLUTION, // tamanho do buffer de desenho, em px
     };
     const mat = new THREE.ShaderMaterial({
       uniforms: this.uniforms,
@@ -156,12 +190,16 @@ export class AsteroidCloud {
         uniform float visible[${MAX_CLASSES}];
         uniform float pixelRatio;
         varying vec4 vColor;
+        #ifdef LITE
+          attribute float end;
+          uniform vec2 resolution;
+        #endif
         void main() {
           int k = int(cls + 0.5);
           if (visible[k] < 0.5) {
             gl_Position = vec4(2.0, 2.0, 2.0, 1.0);  // fora da tela: descartado
             #ifndef LITE
-              gl_PointSize = 0.0;
+              gl_PointSize = 0.0;  // no Direct3D, sem ele o ponto fica com tamanho indefinido
             #endif
             return;
           }
@@ -177,7 +215,9 @@ export class AsteroidCloud {
           vec4 mv = modelViewMatrix * vec4(p, 1.0);
           gl_Position = projectionMatrix * mv;
           vColor = colors[k];
-          #ifndef LITE
+          #ifdef LITE
+            gl_Position.x += end * 2.0 / resolution.x * gl_Position.w;  // segmento de 1 px
+          #else
             gl_PointSize = sizes[k] * pixelRatio;
           #endif
           #include <logdepthbuf_vertex>
@@ -189,17 +229,17 @@ export class AsteroidCloud {
         void main() {
           #include <logdepthbuf_fragment>
           #ifdef LITE
-            float a = 0.8;
+            float a = 1.6;  // compensa a amostra (1 em 4) e o pixel único
           #else
             float a = smoothstep(0.5, 0.15, length(gl_PointCoord - 0.5));
           #endif
-          gl_FragColor = vec4(vColor.rgb, a * vColor.a * opacity);
+          gl_FragColor = vec4(vColor.rgb, min(1.0, a * vColor.a * opacity));
         }`,
       transparent: true,
       depthWrite: false,
     });
-    this.points = new THREE.Points(geom, mat);
-    this.points.frustumCulled = false;
+    this.object = lite ? new THREE.LineSegments(geom, mat) : new THREE.Points(geom, mat);
+    this.object.frustumCulled = false;
 
     this.labelOrbits = [];
     for (const nm of data.meta.named) {
@@ -240,15 +280,17 @@ export class AsteroidCloud {
     this.uniforms.dt.value = t - this.base;
     this.uniforms.pixelRatio.value = pixelRatio;
     this.uniforms.opacity.value = opacity;
-    this.points.visible = opacity > 0.01;
+    this.object.visible = opacity > 0.01;
   }
 
   private rebase(t: number): void {
     const arr = this.m0Attr.array as Float32Array;
     const dt = t - this.data.meta.epoch_unix;
-    for (let k = 0; k < this.count; k++) {
-      const m = (this.m0Epoch[k] + this.n[k] * dt) % TAU;
-      arr[k] = m < 0 ? m + TAU : m;
+    const rep = this.verts;
+    for (let s = 0; s < this.drawn; s++) {
+      let m = (this.m0Epoch[s] + this.n[s] * dt) % TAU;
+      if (m < 0) m += TAU;
+      for (let v = s * rep; v < (s + 1) * rep; v++) arr[v] = m;
     }
     this.m0Attr.needsUpdate = true;
     this.base = t;

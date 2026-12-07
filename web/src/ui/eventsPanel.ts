@@ -41,7 +41,10 @@ export class EventsPanel {
         this.events = await fetchEvents(t - 3 * YEAR, t + 12 * YEAR);
         this.render();
       } catch (e) {
-        this.list.innerHTML = `<li class="ev-loading">não consegui buscar os eventos (${String(e)})</li>`;
+        const li = document.createElement("li");
+        li.className = "ev-loading";
+        li.textContent = `não consegui buscar os eventos (${String(e)})`;
+        this.list.replaceChildren(li);
         this.loading = null;
       }
     })();

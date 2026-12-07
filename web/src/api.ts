@@ -76,7 +76,7 @@ export interface BodyTextures {
 export interface TextureManifest {
   bodies: Record<string, BodyTextures>;
   rings: { saturn?: { file: string; inner_km: number; outer_km: number } };
-  sky: { file: string; frame: string };
+  sky: { file: string; frame: string; encoding?: string };
   credits: string[];
   sizes?: Record<string, number>; // bytes de cada arquivo: serve de versão para o cache do navegador
 }

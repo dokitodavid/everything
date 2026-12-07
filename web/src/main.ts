@@ -13,6 +13,7 @@ import { Grain } from "./render/grain";
 import { LabelPlacer, type LabelCandidate } from "./render/labels";
 import { AdaptiveResolution } from "./render/resolution";
 import { detectGpu } from "./render/gpu";
+import { ATMOSPHERE_QUALITY } from "./render/atmosphere";
 import { Sky } from "./render/sky";
 import { SUN_RADIANCE } from "./render/sun";
 import { TextureStore } from "./render/textureStore";
@@ -66,6 +67,7 @@ async function main(): Promise<void> {
   const canvas = $<HTMLCanvasElement>("view");
   // sem GPU de verdade o WebGL roda na CPU: aí MSAA e sprites de ponto custam caro demais
   const gpu = detectGpu();
+  ATMOSPHERE_QUALITY.samples = gpu.lite ? 6 : 10; // antes de criar os corpos (vira constante no shader)
   const renderer = new THREE.WebGLRenderer({
     canvas, antialias: !gpu.lite, logarithmicDepthBuffer: true, powerPreference: "high-performance",
   });
@@ -89,7 +91,7 @@ async function main(): Promise<void> {
   controls.addEventListener("start", () => (lastUserInput = performance.now()));
 
   // ---------- corpos ----------
-  const store = manifest ? new TextureStore(manifest, renderer) : null;
+  const store = manifest ? new TextureStore(manifest, renderer, gpu.lite) : null;
   const labelLayer = $("labels");
   const views = new Map<string, BodyView>();
   for (const info of catalog.bodies) {
@@ -107,6 +109,7 @@ async function main(): Promise<void> {
       const v = queue.shift();
       if (!v) return;
       const tex = makeBodyTexture(v.info.id);
+      if (tex && gpu.lite) tex.anisotropy = 1; // na CPU a anisotropia é o que mais pesa
       if (tex) v.setFallbackMap(tex);
       setTimeout(next, 0);
     };
@@ -175,7 +178,7 @@ async function main(): Promise<void> {
   fetchAsteroids()
     .then((data) => {
       asteroids = new AsteroidCloud(data, gmSun, labelLayer, gpu.lite);
-      scene.add(asteroids.points);
+      scene.add(asteroids.object);
       for (const g of GROUPS) asteroids.setGroupVisible(g.id, astToggles[g.id].checked);
       $("brand-sub").textContent =
         `Sistema Solar · efemérides JPL DE440s · ${data.meta.count.toLocaleString("pt-BR")} asteroides (JPL SBDB)`;
@@ -468,6 +471,7 @@ async function main(): Promise<void> {
 
   // ---------- painel de informações ----------
   let lastInfo = 0;
+  let lastInfoHtml = "";
   function irradianceOf(v: BodyView): number {
     const p = v.position, s = sunBody.position;
     return (AU_KM / Math.hypot(p[0] - s[0], p[1] - s[1], p[2] - s[2])) ** 2;
@@ -493,6 +497,21 @@ async function main(): Promise<void> {
       if (sep < rs + ro) vis *= 1 - diskOverlap(rs, ro, sep);
     }
     return vis;
+  }
+  /**
+   * A penumbra de o (o cone de sombra parcial, visto do Sol) alcança v agora? Quase nunca: só perto
+   * de eclipses. Fora disso o shader nem olha os ocultadores (o laço por pixel custava ~2 ms sem GPU).
+   */
+  function canShadow(o: BodyView, v: BodyView): boolean {
+    const s = sunBody.position, q = o.position, b = v.position;
+    const ax = q[0] - s[0], ay = q[1] - s[1], az = q[2] - s[2];
+    const dso = Math.hypot(ax, ay, az);
+    const wx = b[0] - q[0], wy = b[1] - q[1], wz = b[2] - q[2];
+    const x = (wx * ax + wy * ay + wz * az) / dso; // quanto v está atrás de o, ao longo do eixo Sol → o
+    if (x < -v.eqRadius) return false;
+    const rho = Math.sqrt(Math.max(0, wx * wx + wy * wy + wz * wz - x * x)); // distância de v ao eixo
+    const penumbra = o.eqRadius + (Math.max(x, 0) * (sunBody.eqRadius + o.eqRadius)) / dso;
+    return rho < (penumbra + v.eqRadius) * 1.02;
   }
   /** Fração iluminada do disco, vista da câmera. */
   function litFraction(v: BodyView, cam: Vec3): number {
@@ -522,9 +541,11 @@ async function main(): Promise<void> {
     if (gh?.ready && toggles.ghosts.checked) {
       rows.push(...ghostRows(v, gh, catalog.bodies.findIndex((b) => b.id === v.info.id)));
     }
-    $("info-rows").innerHTML = rows
+    const html = rows
       .map(([k, val]) => (k === "section" ? `<div class="section">${val}</div>` : `<dt>${k}</dt><dd>${val}</dd>`))
       .join("");
+    // com o relógio parado quase nada muda: refazer o HTML 3× por segundo só custaria layout
+    if (html !== lastInfoHtml) $("info-rows").innerHTML = lastInfoHtml = html;
   }
 
   // ---------- laço principal ----------
@@ -607,6 +628,9 @@ async function main(): Promise<void> {
       status.textContent = "";
       startIntro();
     }
+    // depois da abertura, os corpos ficam na última posição conhecida enquanto a janela nova chega;
+    // se o servidor falhou, diz isso (senão pareceria que o Sistema Solar parou sozinho)
+    setText("status", cache.lastError && !cache.has(clock.t) ? `Sem efemérides para este instante (${cache.lastError}); tentando de novo…` : "");
 
     for (const v of views.values()) v.updateRotation(clock.t);
     director.update(now);
@@ -652,11 +676,12 @@ async function main(): Promise<void> {
       const need = Math.max(1, 0.4 / (E * v.albedo * expo));
       lighting.irradiance = E * (1 + (need - 1) * smoothstep(1, 2, v.displayScale));
       lighting.occluders.length = 0;
-      (OCCLUDERS[v.info.id] ?? []).forEach((id, i) => {
+      for (const id of OCCLUDERS[v.info.id] ?? []) {
         const o = views.get(id)!;
+        if (!canShadow(o, v)) continue;
         tmp.copy(o.group.position).applyMatrix4(camera.matrixWorldInverse);
-        lighting.occluders.push(occl[i].set(tmp.x, tmp.y, tmp.z, o.eqRadius));
-      });
+        lighting.occluders.push(occl[lighting.occluders.length].set(tmp.x, tmp.y, tmp.z, o.eqRadius));
+      }
       v.updateLighting(lighting);
       v.updateTextures(now);
     }
@@ -704,7 +729,7 @@ async function main(): Promise<void> {
       milkyRequested = true;
       store.load(manifest.sky.file, { srgb: false })
         .then((tex) => {
-          sky.setMilkyWay(tex);
+          sky.setMilkyWay(tex, manifest.sky.encoding);
           cameraDirty = true;
         })
         .catch((e) => console.warn("Via Láctea indisponível", e));
@@ -733,7 +758,7 @@ async function main(): Promise<void> {
 
     // asteroides: um uniform por quadro, a GPU resolve Kepler para todos
     if (asteroids) {
-      relScene(sunBody.state, origin, asteroids.points.position);
+      relScene(sunBody.state, origin, asteroids.object.position);
       asteroids.update(clock.t, clock.currentRate, pr, cinema.active ? 0.6 : 1);
     }
 
@@ -806,7 +831,11 @@ async function main(): Promise<void> {
       lastPerf = now;
       const fps = 1000 / resolution.frameMs;
       setText("perf", `${fmt(fps, 0)} fps · ${fmt(pr, 2)}× pixels · exposição ${exposure.value < 0.01 ? exposure.value.toExponential(1) : fmt(exposure.value, 2)}${gpu.lite ? " · modo leve (sem GPU)" : ""}`);
-      if (asteroids) setText("asteroid-perf", `${gpu.lite ? "Shader" : "GPU"}: ${asteroids.count.toLocaleString("pt-BR")} órbitas de Kepler por quadro, zero CPU`);
+      if (asteroids) {
+        setText("asteroid-perf", gpu.lite
+          ? `Modo leve: ${asteroids.drawn.toLocaleString("pt-BR")} de ${asteroids.count.toLocaleString("pt-BR")} órbitas de Kepler por quadro, num shader emulado na CPU`
+          : `GPU: ${asteroids.count.toLocaleString("pt-BR")} órbitas de Kepler por quadro, zero CPU`);
+      }
       if (eventsPanel.open) eventsPanel.highlight(clock.t);
     }
   }
@@ -824,7 +853,7 @@ async function main(): Promise<void> {
             step(fakeNow);
           }
         },
-        rig, clock, director, exposure, views, cinema, eventsPanel, camera, renderer, gpu,
+        rig, clock, director, exposure, views, cinema, eventsPanel, camera, renderer, gpu, sky, scene, store, glare, grain,
         get asteroids() { return asteroids; },
         selectBody, playEvent, toggleTour, setCinema, skipIntro,
       },

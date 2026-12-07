@@ -450,6 +450,16 @@ def _projection_score(lum: np.ndarray, proj, box, star_l: np.ndarray, star_b: np
     return float(np.mean(on) / (np.mean(off) + 1e-6))
 
 
+def milky_way_curve(rgb: np.ndarray) -> np.ndarray:
+    """O mapa do Gaia é uma imagem "esticada" (o fundo de estrelas fracas aparece em toda parte).
+    Para virar céu: ponto de preto em 4% da luminância, contraste 1,8 de volta, 80% da cor.
+    Linear → linear, em [0, 1]. Feito aqui uma vez, e não a cada pixel de cada quadro no navegador."""
+    Y = rgb @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    Yc = (np.clip(Y - 0.04, 0, None) / 0.96) ** 1.8
+    c = (0.2 * Y[..., None] + 0.8 * rgb) * (Yc / np.maximum(Y, 1e-4))[..., None]
+    return np.clip(c, 0, 1)
+
+
 def _milky_way(width: int = 4096) -> dict:
     """Reprojeta o céu do Gaia (galáctico, Hammer–Aitoff) para eclíptico equiretangular."""
     from scipy import ndimage
@@ -483,12 +493,15 @@ def _milky_way(width: int = 4096) -> dict:
     # o fundo do mapa não é preto puro: tira o nível de fundo (percentil 2) e normaliza
     floor = np.percentile(out, 2)
     out = np.clip((out - floor) / (np.percentile(out, 99.9) - floor), 0, 1)
-    img = Image.fromarray((np.sqrt(out) * 255 + 0.5).astype(np.uint8), "RGB")  # raiz: mais níveis no escuro
+    # x^(1/2,4): a parte de potência da curva sRGB. Escalar o brilho por s escala isso por s^(1/2,4)
+    # exatamente, então o navegador chega ao sRGB final com uma multiplicação e uma soma
+    enc = milky_way_curve(out) ** (1 / 2.4)
+    img = Image.fromarray((enc * 255 + 0.5).astype(np.uint8), "RGB")
     _save_webp(img, "milky_way.webp", quality=82)
     return {
         "file": "milky_way.webp",
         "frame": "ecliptic J2000, equiretangular, longitude 0 no centro, norte em cima",
-        "encoding": "sqrt (valor² = brilho relativo)",
+        "encoding": "power1/2.4 (valor^2,4 = brilho relativo, com ponto de preto e contraste)",
         "projection_detected": name,
         "projection_scores": {k: round(v, 3) for k, v in scores.items()},
         "credit": GAIA_CREDIT,

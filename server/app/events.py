@@ -14,6 +14,7 @@ conferem eventos conhecidos.
 
 from __future__ import annotations
 
+import threading
 from datetime import timezone
 from functools import lru_cache
 
@@ -299,6 +300,9 @@ class EventCatalog:
     def __init__(self, eph: Ephemeris):
         self.eph = eph
         self._block = lru_cache(maxsize=32)(self._compute_block)
+        # o pré-cálculo roda numa thread; um pedido que chega no meio espera por ele em vez de
+        # calcular os mesmos blocos de novo em paralelo (~3 s cada, disputando a mesma CPU)
+        self._lock = threading.Lock()
 
     def _compute_block(self, year: int) -> tuple[dict, ...]:
         ts = self.eph.ts
@@ -318,8 +322,10 @@ class EventCatalog:
         y1 = int(1970 + end_unix / 31_557_600) + 1
         blocks = range(y0 - y0 % BLOCK_YEARS, y1 + 1, BLOCK_YEARS)
         seen, out = set(), []
-        for b in blocks:
-            for e in self._block(b):
+        with self._lock:
+            computed = [self._block(b) for b in blocks]
+        for block in computed:
+            for e in block:
                 key = (e["type"], round(e["time_unix"]))
                 if start_unix <= e["time_unix"] <= end_unix and key not in seen:
                     seen.add(key)

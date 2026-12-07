@@ -25,8 +25,10 @@ const LOAD_PX = 14; // raio na tela a partir do qual o mapa real é pedido
 const RELEASE_PX = 2; // abaixo disso por RELEASE_MS, o mapa é devolvido
 const RELEASE_MS = 30_000;
 const FADE_MS = 900;
-// acima deste raio na tela (px CSS), o mapa 4k já amplia os texels no centro do disco: troca pelo 8k
-const HI_PX = 350;
+// o mapa 4k tem 4096/2π ≈ 650 texels por radiano: no centro do disco, um texel por pixel quando o raio
+// chega a ~650 px do buffer de desenho. Abaixo disso, o 8k não se vê (o mipmap 1 dele é o próprio 4k)
+// e só custa download e ~170 MB de memória de vídeo por mapa; acima, o 4k começaria a ampliar
+const HI_PX = 650;
 /** Exagero do relevo (as declividades reais, a 2–3 km por pixel, quase não aparecem fora do terminador). */
 const RELIEF_GAIN: Record<string, number> = { moon: 2.2, mars: 2.6 };
 
@@ -91,6 +93,7 @@ export class BodyView {
   displayScale = 1; // > 1 quando o corpo é desenhado maior para não sumir
   displayRadius: number; // km
   pixelRadius = 0; // raio verdadeiro na tela (px CSS)
+  bufferRadius = 0; // o mesmo, em px do buffer de desenho (px CSS × resolução)
   distanceToCamera = Infinity;
   atmosphere: AtmosphereMesh | null = null;
   rings: RingMesh | null = null;
@@ -100,9 +103,10 @@ export class BodyView {
   private tex: {
     state: "none" | "loading" | "ready"; readyAt: number; smallSince: number; generation: number;
     files: string[]; relief: number; clouds: boolean; night: boolean; hi: boolean; upgrading: boolean;
+    retryAt: number; // depois de uma falha (servidor fora, arquivo faltando), espera antes de pedir de novo
   } = {
     state: "none", readyAt: 0, smallSince: 0, generation: 0, files: [], relief: 0, clouds: false, night: false,
-    hi: false, upgrading: false,
+    hi: false, upgrading: false, retryAt: 0,
   };
 
   constructor(
@@ -249,6 +253,7 @@ export class BodyView {
     this.distanceToCamera = dist;
     const kmPerPixel = (2 * dist * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2)) / viewportHeight;
     this.pixelRadius = this.eqRadius / kmPerPixel;
+    this.bufferRadius = (this.pixelRadius * ORBIT_RESOLUTION.value.y) / viewportHeight;
     this.displayScale = Math.max(1, (MIN_PIXELS * kmPerPixel) / this.eqRadius);
     this.displayRadius = this.eqRadius * this.displayScale;
     const s = this.displayScale;
@@ -317,13 +322,14 @@ export class BodyView {
     const spec = this.store?.manifest?.bodies[this.info.id];
     if (!u || !spec || !this.store) return;
     const t = this.tex;
-    if (t.state === "none" && (this.pixelRadius >= LOAD_PX || this.prefetchRequested)) {
+    // (sem a espera, uma falha virava um pedido novo a cada quadro: 60 por segundo)
+    if (t.state === "none" && now >= t.retryAt && (this.pixelRadius >= LOAD_PX || this.prefetchRequested)) {
       this.prefetchRequested = false;
       t.state = "loading";
       const gen = ++t.generation;
       const store = this.store;
       // começa no 4k (sobe rápido para a GPU); o 8k só vem se a GPU aguenta e o corpo está grande na tela
-      const hi = !spec.map_4k || (store.maxSize >= 8192 && this.pixelRadius > HI_PX);
+      const hi = !spec.map_4k || (store.maxSize >= 8192 && this.bufferRadius > HI_PX);
       const mapFile = hi || !spec.map_4k ? spec.map : spec.map_4k;
       const nightFile = spec.night ? (hi || !spec.night_4k ? spec.night : spec.night_4k) : undefined;
       t.hi = hi;
@@ -375,10 +381,12 @@ export class BodyView {
         })
         .catch((e) => {
           console.warn(`mapa de ${this.info.name} indisponível`, e);
-          if (gen === t.generation) t.state = "none";
+          if (gen !== t.generation) return;
+          t.state = "none";
+          t.retryAt = performance.now() + 10_000;
         });
     }
-    if (t.state === "ready" && !t.hi && !t.upgrading && spec.map_4k && this.store.maxSize >= 8192 && this.pixelRadius > HI_PX) {
+    if (t.state === "ready" && !t.hi && !t.upgrading && now >= t.retryAt && spec.map_4k && this.store.maxSize >= 8192 && this.bufferRadius > HI_PX) {
       this.upgradeTextures(spec);
     }
     if (t.state === "ready") {
@@ -421,7 +429,10 @@ export class BodyView {
         t.files = [...t.files.filter((f) => !small.includes(f)), ...files];
         t.hi = true;
       })
-      .catch((e) => console.warn(`mapa 8k de ${this.info.name} indisponível; fica o 4k`, e))
+      .catch((e) => {
+        console.warn(`mapa 8k de ${this.info.name} indisponível; fica o 4k`, e);
+        t.retryAt = performance.now() + 30_000;
+      })
       .finally(() => (t.upgrading = false));
   }
 

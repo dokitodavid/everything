@@ -71,20 +71,25 @@ float diskOverlap(float r, float R, float d) {
 }
 
 float sunVisibility(vec3 p) {
+  float vis = 1.0;
+  if (occCount == 0) return vis;
   vec3 toSun = sunPosView - p;
   float ds = length(toSun);
   vec3 sd = toSun / ds;
-  float rs = asin(min(1.0, sunRadius / ds));
-  float vis = 1.0;
+  float sinS = min(1.0, sunRadius / ds);
   for (int i = 0; i < MAX_OCC; i++) {
     if (i >= occCount) break;
     vec3 to = occluders[i].xyz - p;
     float d = length(to);
     if (d < occluders[i].w * 1.0001 || dot(to, sd) <= 0.0) continue;
     vec3 od = to / d;
-    float ro = asin(min(1.0, occluders[i].w / d));
-    float sep = atan(length(cross(sd, od)), dot(sd, od));
-    vis *= 1.0 - diskOverlap(rs, ro, sep);
+    // os discos só se tocam se a separação < soma dos raios: cos(sep) > cos(rs + ro), sem trigonometria.
+    // Quase sempre não há eclipse, e o pixel sai daqui sem asin/atan
+    float sinO = min(1.0, occluders[i].w / d);
+    float c = dot(sd, od);
+    if (c <= sqrt(1.0 - sinS * sinS) * sqrt(1.0 - sinO * sinO) - sinS * sinO) continue;
+    float sep = atan(length(cross(sd, od)), c);
+    vis *= 1.0 - diskOverlap(asin(sinS), asin(sinO), sep);
   }
   return vis;
 }
@@ -94,6 +99,7 @@ export const PHASE = /* glsl */ `
 float phaseRayleigh(float c) { return 0.0596831 * (1.0 + c * c); }
 float phaseHG(float c, float g) {
   float g2 = g * g;
-  return 0.0795775 * (1.0 - g2) / pow(max(1e-4, 1.0 + g2 - 2.0 * g * c), 1.5);
+  float k = max(1e-4, 1.0 + g2 - 2.0 * g * c);
+  return 0.0795775 * (1.0 - g2) / (k * sqrt(k));  // k^1,5 sem pow
 }
 `;
